@@ -97,6 +97,9 @@ public class LumosChunkIlluminator
 		public int Z;
 		public int Radius;
 
+		/// <summary>Измерение, к которому принадлежит сфера (группировка по измерениям во время Flush).</summary>
+		public int Dim;
+
 		public DirtyLightSphere(int x, int y, int z, int radius)
 		{
 			X = x;
@@ -112,11 +115,26 @@ public class LumosChunkIlluminator
 	/// <summary>Переиспользуемый буфер: снимок pendingDirtySpheres для одного сброса (flush).</summary>
 	private readonly List<DirtyLightSphere> dirtySphereBuffer = new(256);
 
-	/// <summary>Точное объединение всех "грязных" сфер (упакованные ключи ячеек).</summary>
-	private readonly HashSet<long> dirtyLightCells = [];
+	/// <summary>Точное объединение всех "грязных" ячеек как глобальные индексы внутри региона (см. GlobalCellIndex). Заполняется в BuildDirtyLightCellSet, читается в CommitDirtyLightCells.</summary>
+	private readonly List<int> dirtyCellIndices = new(4096);
 
-	/// <summary>Bounding box текущего "грязного" региона (в мировых координатах). Используется как дешёвый reject-фильтр в ApplyLightToBlock и ProcessRay, чтобы не трогать словарь visitedNodes для лучей, улетевших за пределы региона, который всё равно закоммитится.</summary>
+	/// <summary>Bounding box текущего "грязного" региона (в мировых координатах). Одновременно границы плоского стейджинга: ячейки за пределами не стейджируются, т.к. коммит читает только ячейки грязного набора.</summary>
 	private int dirtyMinX, dirtyMaxX, dirtyMinY, dirtyMaxY, dirtyMinZ, dirtyMaxZ;
+
+	/// <summary>Размеры региона "грязной" области по каждой оси (в блоках).</summary>
+	private int regionSX, regionSY, regionSZ;
+
+	/// <summary>Размеры сетки плиток стейджинга над регионом (плитка = 16³ ячеек).</summary>
+	private int tileGridX, tileGridY, tileGridZ;
+
+	/// <summary>Плоские плитки стейджинга: аллоцируются на каждый флаш, выдаются лениво при первом касании лучом ячейки внутри региона.</summary>
+	private LightTile[] stagingTiles = [];
+
+	/// <summary>Черновой буфер: измерения, присутствующие в очереди грязных сфер (группировка по измерениям во время Flush).</summary>
+	private readonly List<int> dimScratch = new(4);
+
+	/// <summary>Черновой буфер: сферы одного измерения для текущей группы.</summary>
+	private readonly List<DirtyLightSphere> dimGroupScratch = new(256);
 
 	/// <summary>Карта дедупликации: упакованная позиция → индекс в nearbyLightSourcesArray.</summary>
 	private readonly Dictionary<long, int> nearbySourceIndexByPosition = new(512);
@@ -303,7 +321,9 @@ public class LumosChunkIlluminator
 	#region Light staging
 
 	/// <summary>
-	/// Стейджинг накопленных вкладов источников света для одной позиции.
+	/// Стейджинг накопленных вкладов источников света для одной ячейки (позиции).
+	/// Используется как переполнение плоских плиток для ячеек, где больше INLINE_SOURCE_CAPACITY
+	/// различных источников; экземпляры живут в lsabPool между флашами.
 	/// Динамический список — нет жесткого лимита на количество перекрывающихся источников.
 	/// </summary>
 	public class LightSourcesAtBlock
@@ -363,10 +383,51 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	/// <summary>Стейджинг-словарь: упакованная мировая позиция → накопленные источники света (блочный свет).</summary>
-	private Dictionary<long, LightSourcesAtBlock> visitedNodes = new(4096);
+	// ─── Плоские плитки стейджинга: вместо словаря на ячейку — массивы по региону «грязной» области ───
 
-	/// <summary>Пул переиспользуемых экземпляров LightSourcesAtBlock.</summary>
+	private const int TILE_SHIFT = 4;
+	private const int TILE_SIZE = 1 << TILE_SHIFT;                    // 16
+	private const int TILE_MASK = TILE_SIZE - 1;                      // 15
+	private const int TILE_CELLS = TILE_SIZE * TILE_SIZE * TILE_SIZE; // 4096
+
+	/// <summary>Вместимость inline-хранилища различных источников на ячейку плитки (свыше — переполнение в словарь).</summary>
+	private const int INLINE_SOURCE_CAPACITY = 4;
+
+	/// <summary>Маркер в Counts для ячейки, чьи вклады перенесены в overflowStaging.</summary>
+	private const byte OVERFLOW_MARKER = 255;
+
+	/// <summary>Максимум плиток, хранимых в пуле между флашами (ограничение памяти пула).</summary>
+	private const int TILE_POOL_CAPACITY = 64;
+
+	/// <summary>
+	/// Плитка плоских массивов стейджинга (16³ ячеек) на время одного флаша.
+	/// Арендуется из tilePool лениво при первом касании лучом ячейки внутри "грязного" региона.
+	/// Все чтения/записи ограничены Counts/BlockValid; данные за пределами count не читаются.
+	/// </summary>
+	private sealed class LightTile
+	{
+		/// <summary>Идентификаторы источников, страйд INLINE_SOURCE_CAPACITY на ячейку.</summary>
+		public readonly int[] SrcIds = new int[TILE_CELLS * INLINE_SOURCE_CAPACITY];
+		/// <summary>Уровни света, страйд INLINE_SOURCE_CAPACITY на ячейку.</summary>
+		public readonly byte[] Levels = new byte[TILE_CELLS * INLINE_SOURCE_CAPACITY];
+		/// <summary>Количество различных источников, записанных для ячейки (0..INLINE_SOURCE_CAPACITY или OVERFLOW_MARKER).</summary>
+		public readonly byte[] Counts = new byte[TILE_CELLS];
+		/// <summary>Флаг: запись кэш-блока ячейки заполнена.</summary>
+		public readonly byte[] BlockValid = new byte[TILE_CELLS];
+		/// <summary>Кэш «блок → абсорбция → коллизии» для ячейки.</summary>
+		public readonly BlockLookupCacheEntry[] Blocks = new BlockLookupCacheEntry[TILE_CELLS];
+	}
+
+	/// <summary>Плитки, арендованные текущим флашем (очищаются и возвращаются в пул в начале трассировки).</summary>
+	private readonly List<LightTile> usedTiles = new(256);
+
+	/// <summary>Пул переиспользуемых плиток (Zero-GC между флашами).</summary>
+	private readonly Stack<LightTile> tilePool = new(TILE_POOL_CAPACITY);
+
+	/// <summary>Переполнение стейджинга: ячейки, где больше INLINE_SOURCE_CAPACITY различных источников. Ключ — глобальный индекс ячейки внутри региона (см. GlobalCellIndex).</summary>
+	private readonly Dictionary<int, LightSourcesAtBlock> overflowStaging = new(256);
+
+	/// <summary>Пул переиспользуемых экземпляров LightSourcesAtBlock (переполнение стейджинга).</summary>
 	private Stack<LightSourcesAtBlock> lsabPool = new(256);
 
 	/// <summary>
@@ -382,31 +443,34 @@ public class LumosChunkIlluminator
 			   ((long)(dim & 0xFF) << 63);
 	}
 
-	/// <summary>Обратная операция для PackPos с восстановлением знака.</summary>
+	/// <summary>Арендует плитку из пула или создает новую, если пул пуст.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
-	private static void UnpackPos(long key, out int x, out int y, out int z, out int dim)
-	{
-		x = (int)(key & 0x1FFFFF);
-		y = (int)((key >> 21) & 0x1FFFFF);
-		z = (int)((key >> 42) & 0x1FFFFF);
-		dim = (int)((key >> 63) & 0xFF);
+	private LightTile RentTile() => tilePool.Count > 0 ? tilePool.Pop() : new LightTile();
 
-		if ((x & 0x100000) != 0) x |= unchecked((int)0xFFE00000);
-		if ((y & 0x100000) != 0) y |= unchecked((int)0xFFE00000);
-		if ((z & 0x100000) != 0) z |= unchecked((int)0xFFE00000);
+	/// <summary>Локальный индекс ячейки внутри плитки 16³ по регионально-относительным координатам.</summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static int LocalCellIndex(int rx, int ry, int rz) =>
+		((((ry & TILE_MASK) << TILE_SHIFT) | (rz & TILE_MASK)) << TILE_SHIFT) | (rx & TILE_MASK);
+
+	/// <summary>Возвращает плитку, покрывающую ячейку с регионально-относительными координатами; при первом касании арендуется из пула.</summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private LightTile RentOrGetTile(int rx, int ry, int rz)
+	{
+		int ti = ((ry >> TILE_SHIFT) * tileGridZ + (rz >> TILE_SHIFT)) * tileGridX + (rx >> TILE_SHIFT);
+		LightTile tile = stagingTiles[ti];
+		if (tile is null)
+		{
+			tile = RentTile();
+			stagingTiles[ti] = tile;
+			usedTiles.Add(tile);
+		}
+		return tile;
 	}
 
-	/// <summary>Возвращает существующую запись или создает новую из пула.</summary>
-	private LightSourcesAtBlock GetOrCreateLsab(long key)
-	{
-		if (visitedNodes.TryGetValue(key, out var lsab))
-			return lsab;
-
-		lsab = lsabPool.Count > 0 ? lsabPool.Pop() : new LightSourcesAtBlock();
-		lsab.Reset();
-		visitedNodes[key] = lsab;
-		return lsab;
-	}
+	/// <summary>Глобальный индекс ячейки внутри "грязного" региона по мировым координатам.</summary>
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private int GlobalCellIndex(int x, int y, int z) =>
+		((y - dirtyMinY) * regionSZ + (z - dirtyMinZ)) * regionSX + (x - dirtyMinX);
 
 	/// <summary>
 	/// Закэшированный результат GetBlockAndAbsorption и GetRayCollisionBoxes для одной позиции.
@@ -422,10 +486,9 @@ public class LumosChunkIlluminator
 	}
 
 	/// <summary>
-	/// Кэш "позиция → (блок, поглощение, microBE)" на время одного FlushPendingBlockLightUpdates.
-	/// Устраняет повторные проходы по ChunkDataLayer (палитра + rwlock) для вокселей,
-	/// через которые проходят десятки/сотни лучей одного и того же источника
-	/// (особенно вблизи источника, где лучи ещё не разошлись).
+	/// Резервный кэш "позиция → (блок, поглощение, microBE)" для ячеек ВНЕ региона "грязной" области
+	/// (пограничные лучи всё равно могут их пересекать). Ячейки внутри региона кэшируются в плоских
+	/// плитках (LightTile.Blocks) — без хеширования упакованных ключей.
 	/// Заполняется лениво в GetBlockAndAbsorptionCached, чистится в TraceNearbyBlockLights.
 	/// </summary>
 	private readonly Dictionary<long, BlockLookupCacheEntry> blockLookupCache = new(8192);
@@ -441,40 +504,81 @@ public class LumosChunkIlluminator
 	/// трассировки блочного света, так как живой chunk.Data не модифицируется во время
 	/// трассировки (см. комментарий в FlushPendingBlockLightUpdates) — а значит результат
 	/// для конкретной позиции не может измениться до следующего Clear().
+	/// Ячейки внутри региона кэшируются в плоской плитке (tile, localIndex) — без хеширования
+	/// упакованных ключей; ячейки вне региона откатываются к blockLookupCache по упакованному
+	/// ключу (пограничные лучи всё равно могут их пересекать).
 	/// </summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private void GetBlockAndAbsorptionCached(
 		IWorldChunk chunk,
 		int index3d,
 		BlockPos pos,
+		LightTile tile, int localIndex, bool inRegion,
 		out Block block,
 		out int baseAbsorption,
 		out BlockEntityMicroBlock microBE,
-		out Cuboidf[] collisionBoxes, out bool hasCollisionBoxes,
-		out long packedKey)  
+		out Cuboidf[] collisionBoxes, out bool hasCollisionBoxes)
 	{
-		packedKey = PackPos(pos.X, pos.Y, pos.Z, currentDim);
-		if (blockLookupCache.TryGetValue(packedKey, out BlockLookupCacheEntry cached))
+		if (inRegion)
 		{
-			block = cached.Block;
-			baseAbsorption = cached.BaseAbsorption;
-			microBE = cached.MicroBE;
-			collisionBoxes = cached.CollisionBoxes;
-			hasCollisionBoxes = cached.HasCollisionBoxes;
+			if (tile.BlockValid[localIndex] != 0)
+			{
+				BlockLookupCacheEntry cached = tile.Blocks[localIndex];
+				block = cached.Block;
+				baseAbsorption = cached.BaseAbsorption;
+				microBE = cached.MicroBE;
+				collisionBoxes = cached.CollisionBoxes;
+				hasCollisionBoxes = cached.HasCollisionBoxes;
+				return;
+			}
+
+			GetBlockAndAbsorption(chunk, index3d, pos, out block, out baseAbsorption, out microBE);
+
+			Cuboidf[] boxes = null;
+			bool hasBoxes = false;
+
+			// Для микроблоков коллизии не используются в трассировке, для воздуха их нет
+			if (microBE is null && block.Id != 0)
+			{
+				boxes = GetRayCollisionBoxes(block, pos);
+				hasBoxes = boxes is not null && boxes.Length > 0;
+			}
+
+			tile.BlockValid[localIndex] = 1;
+			tile.Blocks[localIndex] = new BlockLookupCacheEntry
+			{
+				Block = block,
+				BaseAbsorption = baseAbsorption,
+				MicroBE = microBE,
+				CollisionBoxes = boxes,
+				HasCollisionBoxes = hasBoxes
+			};
+
+			collisionBoxes = boxes;
+			hasCollisionBoxes = hasBoxes;
 			return;
 		}
 
-		// Заполняем кэш из основного метода и дополнительно получаем коллайды для лучей
+		long packedKey = PackPos(pos.X, pos.Y, pos.Z, currentDim);
+		if (blockLookupCache.TryGetValue(packedKey, out BlockLookupCacheEntry cachedEntry))
+		{
+			block = cachedEntry.Block;
+			baseAbsorption = cachedEntry.BaseAbsorption;
+			microBE = cachedEntry.MicroBE;
+			collisionBoxes = cachedEntry.CollisionBoxes;
+			hasCollisionBoxes = cachedEntry.HasCollisionBoxes;
+			return;
+		}
+
 		GetBlockAndAbsorption(chunk, index3d, pos, out block, out baseAbsorption, out microBE);
 
-		Cuboidf[] boxes = null;
-		bool hasBoxes = false;
+		Cuboidf[] fallbackBoxes = null;
+		bool fallbackHasBoxes = false;
 
-		// Для микроблоков коллизии не используются в трассировке, для воздуха их нет
 		if (microBE is null && block.Id != 0)
 		{
-			boxes = GetRayCollisionBoxes(block, pos);
-			hasBoxes = boxes is not null && boxes.Length > 0;
+			fallbackBoxes = GetRayCollisionBoxes(block, pos);
+			fallbackHasBoxes = fallbackBoxes is not null && fallbackBoxes.Length > 0;
 		}
 
 		blockLookupCache[packedKey] = new BlockLookupCacheEntry
@@ -482,25 +586,39 @@ public class LumosChunkIlluminator
 			Block = block,
 			BaseAbsorption = baseAbsorption,
 			MicroBE = microBE,
-			CollisionBoxes = boxes,
-			HasCollisionBoxes = hasBoxes
+			CollisionBoxes = fallbackBoxes,
+			HasCollisionBoxes = fallbackHasBoxes
 		};
 
-		collisionBoxes = boxes;
-		hasCollisionBoxes = hasBoxes;
+		collisionBoxes = fallbackBoxes;
+		hasCollisionBoxes = fallbackHasBoxes;
 	}
 
 
-	/// <summary>Возвращает все записи стейджинга в пул и очищает словарь.</summary>
-	private void RecycleVisitedNodes()
+	/// <summary>
+	/// Сбрасывает стейджинг текущего флаша: плитки возвращаются в пул, переполнение — в lsabPool.
+	/// Counts/BlockValid обнуляются (они гейтят все чтения); SrcIds/Levels за пределами count никогда не читаются,
+	/// поэтому не очищаются. Массивы Blocks обнуляются, чтобы отпустить ссылки Block/BE/Cuboidf для GC.
+	/// </summary>
+	private void RecycleStaging()
 	{
-		foreach (var kvp in visitedNodes)
+		foreach (LightTile tile in usedTiles)
+		{
+			Array.Clear(tile.Counts, 0, tile.Counts.Length);
+			Array.Clear(tile.BlockValid, 0, tile.BlockValid.Length);
+			Array.Clear(tile.Blocks, 0, tile.Blocks.Length);
+			if (tilePool.Count < TILE_POOL_CAPACITY)
+				tilePool.Push(tile);
+		}
+		usedTiles.Clear();
+
+		foreach (KeyValuePair<int, LightSourcesAtBlock> kvp in overflowStaging)
 		{
 			kvp.Value.Reset();
 			if (lsabPool.Count < 512)
 				lsabPool.Push(kvp.Value);
 		}
-		visitedNodes.Clear();
+		overflowStaging.Clear();
 	}
 
 	#endregion
@@ -1021,10 +1139,28 @@ public class LumosChunkIlluminator
 			tmpPos.Set(x, y, z);
 			tmpPos.dimension = currentDim;
 
-			GetBlockAndAbsorptionCached(chunk, index3d, tmpPos,
+			// Плоский регион стейджинга: ячейки внутри bbox "грязных" сфер адресуем индексом плитки
+			// без хеширования упакованных координат. Ячейки вне региона на коммит всё равно не
+			// попадают (он читает только грязный набор), поэтому их вклады не стейджируются;
+			// кэш блоков для них откатывается к словарю.
+			int rx = x - dirtyMinX;
+			int ry = y - dirtyMinY;
+			int rz = z - dirtyMinZ;
+			bool inRegion = (uint)rx < (uint)regionSX &&
+				(uint)ry < (uint)regionSY &&
+				(uint)rz < (uint)regionSZ;
+
+			LightTile tile = null;
+			int localIndex = 0;
+			if (inRegion)
+			{
+				tile = RentOrGetTile(rx, ry, rz);
+				localIndex = LocalCellIndex(rx, ry, rz);
+			}
+
+			GetBlockAndAbsorptionCached(chunk, index3d, tmpPos, tile, localIndex, inRegion,
 				out Block block, out int baseAbsorption, out BlockEntityMicroBlock microBE,
-				out Cuboidf[] cachedBoxes, out bool cachedHasGeometry,
-				out long posKey);
+				out Cuboidf[] cachedBoxes, out bool cachedHasGeometry);
 
 			float stepDistance = segEnd - segStart;
 			energy -= stepDistance; // Потеря энергии просто от прохождения расстояния в воздухе
@@ -1097,15 +1233,16 @@ public class LumosChunkIlluminator
 				}
 			}
 
-			if (energy > 0f)
+			if (inRegion)
 			{
-				ApplyLightToBlock(posKey, energy, ray.SourceId);
-			}
-			else if (energyAtSurface > 0f)
-			{
-				if (!isDoor)
-
-					ApplyLightToBlock(posKey, energyAtSurface, ray.SourceId);
+				if (energy > 0f)
+				{
+					ApplyLightToBlock(tile, localIndex, rx, ry, rz, energy, ray.SourceId);
+				}
+				else if (energyAtSurface > 0f && !isDoor)
+				{
+					ApplyLightToBlock(tile, localIndex, rx, ry, rz, energyAtSurface, ray.SourceId);
+				}
 			}
 
 			// Однократное отражение
@@ -1180,24 +1317,69 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	/// <summary>Записывает вклад источника в стейджинг-словарь.</summary>
-	private void ApplyLightToBlock(long key, float energy, int sourceId)
+	/// <summary>Записывает вклад источника в плоские плитки стейджинга. Вызывается только для ячеек внутри "грязного" региона.</summary>
+	private void ApplyLightToBlock(LightTile tile, int localIndex, int rx, int ry, int rz, float energy, int sourceId)
 	{
 		int lightLevel = (int)energy;
 		if (lightLevel <= 0)
 			return;
 
-		var lsab = GetOrCreateLsab(key);
-		lsab.AddOrUpdate(sourceId, (byte)lightLevel);
+		byte level = (byte)lightLevel;
+		int count = tile.Counts[localIndex];
+
+		if (count == OVERFLOW_MARKER)
+		{
+			GetOrCreateOverflowLsab(rx, ry, rz).AddOrUpdate(sourceId, level);
+			return;
+		}
+
+		int slot = localIndex << 2; // страйд INLINE_SOURCE_CAPACITY на ячейку
+		for (int i = 0; i < count; i++)
+		{
+			if (tile.SrcIds[slot + i] == sourceId)
+			{
+				if (level > tile.Levels[slot + i])
+					tile.Levels[slot + i] = level;
+				return;
+			}
+		}
+
+		if (count < INLINE_SOURCE_CAPACITY)
+		{
+			tile.SrcIds[slot + count] = sourceId;
+			tile.Levels[slot + count] = level;
+			tile.Counts[localIndex] = (byte)(count + 1);
+			return;
+		}
+
+		// Переполнение: переносим inline-записи в переиспользуемый LightSourcesAtBlock и помечаем ячейку
+		LightSourcesAtBlock lsab = GetOrCreateOverflowLsab(rx, ry, rz);
+		for (int i = 0; i < count; i++)
+			lsab.AddOrUpdate(tile.SrcIds[slot + i], tile.Levels[slot + i]);
+		lsab.AddOrUpdate(sourceId, level);
+		tile.Counts[localIndex] = OVERFLOW_MARKER;
+	}
+
+	/// <summary>Возвращает переполняющий стейджинг ячейки, создавая его из пула при первом переполнении.</summary>
+	private LightSourcesAtBlock GetOrCreateOverflowLsab(int rx, int ry, int rz)
+	{
+		int key = (ry * regionSZ + rz) * regionSX + rx;
+		if (overflowStaging.TryGetValue(key, out LightSourcesAtBlock lsab))
+			return lsab;
+
+		lsab = lsabPool.Count > 0 ? lsabPool.Pop() : new LightSourcesAtBlock();
+		lsab.Reset();
+		overflowStaging[key] = lsab;
+		return lsab;
 	}
 
 	/// <summary>
-	/// Трассирует все ближайшие источники (прямые + отраженные лучи) в visitedNodes.
+	/// Трассирует все ближайшие источники (прямые + отраженные лучи) в плоские плитки стейджинга.
 	/// Каждый источник обрабатывается полностью перед началом следующего.
 	/// </summary>
 	private void TraceNearbyBlockLights()
 	{
-		RecycleVisitedNodes();
+		RecycleStaging();
 		blockLookupCache.Clear();
 
 		// Заполняем shared chunk cache на основе уже загруженных чанков
@@ -1236,9 +1418,13 @@ public class LumosChunkIlluminator
 
 			ResetRayPool();
 
-			// Сам блок-источник всегда получает полную яркость
-			var key = PackPos(source.posX, source.posY, source.posZ);
-			ApplyLightToBlock(key, brightness, srcIdx);
+			// Сам блок-источник всегда получает полную яркость.
+			// Ячейка вне региона не стейджируется: её вклад всё равно не попадёт в коммит.
+			int rx = source.posX - dirtyMinX;
+			int ry = source.posY - dirtyMinY;
+			int rz = source.posZ - dirtyMinZ;
+			if ((uint)rx < (uint)regionSX && (uint)ry < (uint)regionSY && (uint)rz < (uint)regionSZ)
+				ApplyLightToBlock(RentOrGetTile(rx, ry, rz), LocalCellIndex(rx, ry, rz), rx, ry, rz, brightness, srcIdx);
 
 			float sourceX = source.posX + 0.5f;
 			float sourceY = source.posY + 0.5f;
@@ -1586,7 +1772,10 @@ public class LumosChunkIlluminator
 			return;
 		}
 
-		pendingDirtySpheres.Add(key, new DirtyLightSphere(posX, posY, posZ, radius));
+		// Измерение выводим из InternalY (та же конвенция, что в PlaceBlockLight / UpdateSunLight),
+		// а не из currentDim: очередь может заполняться вызовами, не обновлявшими currentDim.
+		int sphereDim = posY >= 32768 ? posY / 32768 : 0;
+		pendingDirtySpheres.Add(key, new DirtyLightSphere(posX, posY, posZ, radius) { Dim = sphereDim });
 	}
 
 	/// <summary>
@@ -1734,13 +1923,12 @@ public class LumosChunkIlluminator
 
 	/// <summary>
 	/// Вычисляет упакованное значение блочного света из всех вкладов источников,
-	/// накопленных в стейджинг-словаре для одного блока.
-	/// Не затрагивает chunk.Lighting.
+	/// накопленных в стейджинге для одной ячейки. Не затрагивает chunk.Lighting.
 	/// Формат упаковки: [0..4] Brightness, [5..9] Hue, [10..15] Saturation.
+	/// srcIds/levels — плоские массивы плитки или переполнения; slotOffset — смещение первого элемента ячейки.
 	/// </summary>
-	private int CalculatePackedLight(LightSourcesAtBlock lsab)
+	private int CalculatePackedLight(int[] srcIds, int slotOffset, byte[] levels, int lightCount)
 	{
-		int lightCount = lsab.count;
 		if (lightCount <= 0)
 			return 0;
 
@@ -1749,7 +1937,7 @@ public class LumosChunkIlluminator
 
 		for (int i = 0; i < lightCount; i++)
 		{
-			int level = lsab.levels[i];
+			int level = levels[slotOffset + i];
 			if (level > maxLevel) maxLevel = level;
 			totalWeight += level;
 		}
@@ -1762,8 +1950,8 @@ public class LumosChunkIlluminator
 
 		for (int i = 0; i < lightCount; i++)
 		{
-			int sourceIndex = lsab.srcIds[i];
-			int level = lsab.levels[i];
+			int sourceIndex = srcIds[slotOffset + i];
+			int level = levels[slotOffset + i];
 
 			if ((uint)sourceIndex >= (uint)nearbyCount)
 				continue;
@@ -1804,9 +1992,17 @@ public class LumosChunkIlluminator
 	{
 		int num = chunkSize;
 
-		foreach (long key in dirtyLightCells)
+		foreach (int cellIndex in dirtyCellIndices)
 		{
-			UnpackPos(key, out int x, out int y, out int z, out _);
+			// Распаковываем глобальный индекс ячейки обратно в мировые координаты.
+			int rx = cellIndex % regionSX;
+			int rest = cellIndex / regionSX;
+			int rz = rest % regionSZ;
+			int ry = rest / regionSZ;
+
+			int x = rx + dirtyMinX;
+			int y = ry + dirtyMinY;
+			int z = rz + dirtyMinZ;
 
 			IWorldChunk chunk = chunkProvider.GetUnpackedChunkFast(
 				x / num, y / num, z / num, notRecentlyAccessed: true);
@@ -1819,8 +2015,24 @@ public class LumosChunkIlluminator
 			// Нет вклада → свет должен исчезнуть
 			int newLight = 0;
 
-			if (visitedNodes.TryGetValue(key, out LightSourcesAtBlock lsab))
-				newLight = CalculatePackedLight(lsab);
+			int ti = ((ry >> TILE_SHIFT) * tileGridZ + (rz >> TILE_SHIFT)) * tileGridX + (rx >> TILE_SHIFT);
+			LightTile tile = stagingTiles[ti];
+			if (tile is not null)
+			{
+				int localIndex = LocalCellIndex(rx, ry, rz);
+				int count = tile.Counts[localIndex];
+
+				if (count == OVERFLOW_MARKER)
+				{
+					int overflowKey = (ry * regionSZ + rz) * regionSX + rx;
+					if (overflowStaging.TryGetValue(overflowKey, out LightSourcesAtBlock lsab))
+						newLight = CalculatePackedLight(lsab.srcIds, 0, lsab.levels, lsab.count);
+				}
+				else if (count > 0)
+				{
+					newLight = CalculatePackedLight(tile.SrcIds, localIndex << 2, tile.Levels, count);
+				}
+			}
 
 			int oldLight = chunk.Lighting.GetBlocklight(index3d);
 
@@ -1837,12 +2049,13 @@ public class LumosChunkIlluminator
 	}
 
 	/// <summary>
-	/// Строит точный набор "грязных" ячеек (упакованные ключи) из всех "грязных" сфер.
+	/// Строит точный набор "грязных" ячеек (глобальные индексы внутри региона) из всех "грязных" сфер.
 	/// Использует отсечение по уравнению сферы для каждой оси для плотного прилегания.
+	/// Первый проход считает bbox региона и выделяет сетку плиток стейджинга, второй — заполняет ячейки.
 	/// </summary>
 	private void BuildDirtyLightCellSet(List<DirtyLightSphere> spheres)
 	{
-		dirtyLightCells.Clear();
+		dirtyCellIndices.Clear();
 
 		dirtyMinX = int.MaxValue; dirtyMaxX = int.MinValue;
 		dirtyMinY = int.MaxValue; dirtyMaxY = int.MinValue;
@@ -1852,12 +2065,12 @@ public class LumosChunkIlluminator
 		int minValidY = dimOffset;
 		int maxValidY = dimOffset + mapsizey - 1;
 
+		// Проход 1: bbox объединения всех сфер (та же кламповая логика, что и при заполнении).
 		for (int si = 0; si < spheres.Count; si++)
 		{
 			DirtyLightSphere sphere = spheres[si];
 
 			int radius = sphere.Radius;
-			int radiusSquared = radius * radius;
 
 			int minX = Math.Max(0, sphere.X - radius);
 			int maxX = Math.Min(mapsizex - 1, sphere.X + radius);
@@ -1872,6 +2085,37 @@ public class LumosChunkIlluminator
 			if (maxY > dirtyMaxY) dirtyMaxY = maxY;
 			if (minZAll < dirtyMinZ) dirtyMinZ = minZAll;
 			if (maxZAll > dirtyMaxZ) dirtyMaxZ = maxZAll;
+		}
+
+		if (dirtyMinX > dirtyMaxX || dirtyMinY > dirtyMaxY || dirtyMinZ > dirtyMaxZ)
+		{
+			// Ни одна сфера не дала валидных ячеек: регион пуст, трассировка для группы пропускается.
+			regionSX = regionSY = regionSZ = 0;
+			tileGridX = tileGridY = tileGridZ = 0;
+			stagingTiles = [];
+			return;
+		}
+
+		regionSX = dirtyMaxX - dirtyMinX + 1;
+		regionSY = dirtyMaxY - dirtyMinY + 1;
+		regionSZ = dirtyMaxZ - dirtyMinZ + 1;
+		tileGridX = (regionSX + TILE_SIZE - 1) >> TILE_SHIFT;
+		tileGridY = (regionSY + TILE_SIZE - 1) >> TILE_SHIFT;
+		tileGridZ = (regionSZ + TILE_SIZE - 1) >> TILE_SHIFT;
+		stagingTiles = new LightTile[tileGridX * tileGridY * tileGridZ];
+
+		// Проход 2: заполняем список грязных ячеек глобальными индексами внутри региона.
+		for (int si = 0; si < spheres.Count; si++)
+		{
+			DirtyLightSphere sphere = spheres[si];
+
+			int radius = sphere.Radius;
+			int radiusSquared = radius * radius;
+
+			int minX = Math.Max(0, sphere.X - radius);
+			int maxX = Math.Min(mapsizex - 1, sphere.X + radius);
+			int minY = Math.Max(minValidY, sphere.Y - radius);
+			int maxY = Math.Min(maxValidY, sphere.Y + radius);
 
 			for (int x = minX; x <= maxX; x++)
 			{
@@ -1892,7 +2136,7 @@ public class LumosChunkIlluminator
 					int maxZ = Math.Min(mapsizez - 1, sphere.Z + zRadius);
 
 					for (int z = minZ; z <= maxZ; z++)
-						dirtyLightCells.Add(PackPos(x, y, z, currentDim));
+						dirtyCellIndices.Add(GlobalCellIndex(x, y, z));
 				}
 			}
 		}
@@ -1926,20 +2170,46 @@ public class LumosChunkIlluminator
 			// останутся в очереди для следующего сброса.
 			pendingDirtySpheres.Clear();
 
-			// 1. Строим объединение "грязных" ячеек (живые данные не изменены)
-			BuildDirtyLightCellSet(dirtySphereBuffer);
+			// Группируем сферы по измерениям: bbox региона, плитки и стейджинг dimension-локальны;
+			// смешать координаты разных измерений в одном регионе нельзя.
+			dimScratch.Clear();
+			foreach (DirtyLightSphere sphere in dirtySphereBuffer)
+				if (!dimScratch.Contains(sphere.Dim))
+					dimScratch.Add(sphere.Dim);
 
-			if (dirtyLightCells.Count == 0)
-				return touchedChunks;
+			foreach (int dim in dimScratch)
+			{
+				currentDim = dim;
 
-			// 2. Находим все источники, влияющие на "грязную" область
-			LoadSourcesIntersectingDirtySpheres(dirtySphereBuffer);
+				List<DirtyLightSphere> spheres;
+				if (dimScratch.Count == 1)
+				{
+					spheres = dirtySphereBuffer;
+				}
+				else
+				{
+					dimGroupScratch.Clear();
+					foreach (DirtyLightSphere sphere in dirtySphereBuffer)
+						if (sphere.Dim == dim)
+							dimGroupScratch.Add(sphere);
+					spheres = dimGroupScratch;
+				}
 
-			// 3. Дорогостоящий этап: трассировка в стейджинг (chunk.Lighting не тронут)
-			TraceNearbyBlockLights();
+				// 1. Строим объединение "грязных" ячеек (живые данные не изменены)
+				BuildDirtyLightCellSet(spheres);
 
-			// 4. Быстрый этап: фиксация полного результата
-			CommitDirtyLightCells(touchedChunks, modifiedChunks);
+				if (dirtyCellIndices.Count == 0)
+					continue;
+
+				// 2. Находим все источники, влияющие на "грязную" область
+				LoadSourcesIntersectingDirtySpheres(spheres);
+
+				// 3. Дорогостоящий этап: трассировка в стейджинг (chunk.Lighting не тронут)
+				TraceNearbyBlockLights();
+
+				// 4. Быстрый этап: фиксация полного результата
+				CommitDirtyLightCells(touchedChunks, modifiedChunks);
+			}
 
 			// Помечаем каждый измененный чанк один раз
 			foreach (IWorldChunk chunk in modifiedChunks.Values)
@@ -1949,8 +2219,9 @@ public class LumosChunkIlluminator
 		}
 		finally
 		{
-			dirtyLightCells.Clear();
+			dirtyCellIndices.Clear();
 			dirtySphereBuffer.Clear();
+			dimScratch.Clear();
 			isFlushingBlockLight = false;
 		}
 	}
