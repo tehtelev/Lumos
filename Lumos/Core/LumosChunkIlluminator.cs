@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection.Metadata.Ecma335;
@@ -314,10 +314,28 @@ public class LumosChunkIlluminator
 
 		public LightSourcesAtBlock() { srcIds = new int[4]; levels = new byte[4]; }
 
+		/// <summary>
+		/// Сбрасывает запись для переиспользования из пула. Массивы также обнуляются целиком:
+		/// экземпляры живут в lsabPool между флашами, и устаревшие srcIds/levels в слотх
+		/// за пределами count не должны нигде читаться (см. комментарий в AddOrUpdate).
+		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
-		public void Reset() => count = 0;
+		public void Reset()
+		{
+			count = 0;
+			Array.Clear(srcIds, 0, srcIds.Length);
+			Array.Clear(levels, 0, levels.Length);
+		}
 
-		/// <summary>Развернутая версия для минимизации оверхеда при типичных малых количествах источников.</summary>
+		/// <summary>
+		/// Добавляет или обновляет вклад источника (хранится max level на источник).
+		/// ВАЖНО: слоты с индексом >= count читать и писать нельзя. Старая развёрнутая
+		/// версия проверяла "srcIds[1] == srcId" при count==1 (и srcIds[2] при count==2)
+		/// ДО записи — в пуленных экземплярах там оставались устаревшие srcId прошлых
+		/// флашей. Ложное совпадение записывало уровень в невидимый слот и молча теряло
+		/// вклад источника: ячейки, где этот источник был самым ярким, темнели —
+		/// "невозможные тени" между двумя источниками света после установки блоков.
+		/// </summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public void AddOrUpdate(int srcId, byte level)
 		{
@@ -328,21 +346,8 @@ public class LumosChunkIlluminator
 			}
 			if (srcIds[0] == srcId) { if (level > levels[0]) levels[0] = level; return; }
 
-			if (count == 1)
-			{
-				if (srcIds[1] == srcId) { if (level > levels[1]) levels[1] = level; return; }
-				srcIds[1] = srcId; levels[1] = level; count = 2;
-				return;
-			}
-			if (count == 2)
-			{
-				if (srcIds[2] == srcId) { if (level > levels[2]) levels[2] = level; return; }
-				srcIds[2] = srcId; levels[2] = level; count = 3;
-				return;
-			}
-
-			// Fallback для >= 3 источников (редкий случай в типичных сценах)
-			for (int i = 0; i < count; i++)
+			// Дедупликация строго в пределах [0, count)
+			for (int i = 1; i < count; i++)
 			{
 				if (srcIds[i] == srcId) { if (level > levels[i]) levels[i] = level; return; }
 			}
