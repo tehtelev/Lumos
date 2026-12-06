@@ -1,4 +1,4 @@
-﻿using HarmonyLib;
+using HarmonyLib;
 using Lumos.Core;
 using System;
 using System.Reflection;
@@ -128,11 +128,9 @@ public static class BlockAccessorWorldGen_RunScheduled_Patch
         // Первая инициализация reflection
         if (!EnsureReflectionResolved(__instance))
         {
-            // Reflection не удался — пропускаем, даём работать ванильному коду?
-            // Нет, мы же уже отменили его вызов через return false ниже.
-            // Поэтому возвращаем true, чтобы ванильный код выполнился как fallback.
-            // Но тогда наш prefix должен вернуть true в этом случае.
-            return true; // вызвать оригинал как fallback
+            // Reflection не удался — возвращаем true, чтобы ванильный метод
+            // отработал как fallback (prefix не отменяет оригинал).
+            return true;
         }
 
         // 1. Достаём map chunk

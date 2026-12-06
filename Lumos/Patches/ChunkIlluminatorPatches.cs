@@ -1,4 +1,4 @@
-﻿using HarmonyLib;
+using HarmonyLib;
 using Lumos.Core;
 using System.Collections.Generic;
 using Vintagestory.API.Common;
@@ -11,8 +11,10 @@ using Vintagestory.Server;
 namespace Lumos.Patches;
 
 /// <summary>
-/// Harmony-патчи на ванильный ChunkIlluminator. Стратегия: Prefix-патчи,
-/// лениво создающие LumosChunkIlluminator через LumosStateHolder.GetOrCreate().
+/// Harmony-патчи на ванильный ChunkIlluminator. Стратегия: в основном Prefix-патчи,
+/// полностью заменяющие ванильные методы, плюс постфиксы для инициализации мировых
+/// кэшей и финального сброса накопленного пакета в конце очереди.
+/// LumosChunkIlluminator создаётся лениво через LumosStateHolder.GetOrCreate().
 /// </summary>
 public static class ChunkIlluminatorPatches
 {

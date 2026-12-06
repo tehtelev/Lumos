@@ -1,4 +1,4 @@
-﻿using HarmonyLib;
+using HarmonyLib;
 using Vintagestory.API.Common;
 using Vintagestory.API.MathTools;
 using Vintagestory.GameContent;
@@ -7,7 +7,10 @@ namespace Lumos.Patches;
 
 public static class DoorRelightPatches
 {
-    /// <summary>Поглощение "фантомного" блока-призрака, через который пробрасывается свет для пересчёта.</summary>
+    /// <summary>
+    /// Сентинель (фантомное) значение поглощения: реального блока с таким поглощением нет.
+    /// Передаётся в MarkAbsorptionChanged, чтобы триггернуть пересчёт света вокруг двери/люка.
+    /// </summary>
     public const int FAKE_BLOCKER_ABSORPTION = 33;
 
     /// <summary>

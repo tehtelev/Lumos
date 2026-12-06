@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
@@ -14,12 +14,13 @@ namespace Lumos.Core;
 /// </summary>
 public struct MicroblockLightProfile
 {
-    /// <summary>Эффективное поглощение света вдоль осей X, Y (солнечный), Z. Диапазон 0–99.</summary>
+    /// <summary>Эффективное поглощение света вдоль осей X, Y (солнечный), Z. Диапазон 0–32 (клампится до MAX_LIGHT_FOR_ABS).</summary>
     public byte EffectiveAbsX;
     public byte EffectiveAbsY;
     public byte EffectiveAbsZ;
 
-    /// <summary>Доля занятости (0–255) для каждой оси. Используется для масштабирования энергии в рейтрейсинге.</summary>
+    /// <summary>Доля занятости (0–255) для каждой оси. Вычисляется всегда, но в текущей
+    /// трассировке не читается — зарезервировано для будущих улучшений сэмплинга.</summary>
     public byte SolidityX;
     public byte SolidityY;
     public byte SolidityZ;
@@ -153,12 +154,13 @@ public static class MicroblockLightCache
         return hash;
     }
 
+    /// <summary>Потолок поглощения для колонки (MAX_BLOCK_LIGHT_LEVEL + 1 = 32).</summary>
+    private const int MAX_LIGHT_FOR_ABS = 32;
+
     /// <summary>
     /// Вычисляет световой профиль из воксельных данных BlockEntity.
     /// Сложность: O(16³) = 4096 итераций. Выполняется один раз для уникальной конфигурации.
     /// </summary>
-    private const int MAX_LIGHT_FOR_ABS = 32; // MAX_BLOCK_LIGHT_LEVEL + 1
-
     private static MicroblockLightProfile ComputeProfile(
         BlockEntityMicroBlock microBE,
         IList<Block> blockTypes)

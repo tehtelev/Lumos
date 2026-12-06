@@ -657,7 +657,7 @@ public class LumosChunkIlluminator
 
 	#region Ray Tracing
 
-	/// <summary>Активный луч трассировки в кольцевом буфере.</summary>
+	/// <summary>Активный луч трассировки в стеке пула лучей (LIFO).</summary>
 	private struct LightRay
 	{
 		public float OriginX, OriginY, OriginZ;
@@ -668,7 +668,9 @@ public class LumosChunkIlluminator
 		public int SourceId;
 	}
 
-	/// <summary>Кольцевой буфер фиксированного размера для активных лучей.</summary>
+	/// <summary>Стек фиксированного размера для активных лучей (push/pop на вершине, LIFO).
+	/// Отражения обрабатываются в порядке обхода в глубину — сразу после луча-родителя,
+	/// что даёт лучшую локальность кэша плиток стейджинга, кэша блоков и данных чанков.</summary>
 	private LightRay[] rayPool;
 	private int rayPoolTop; // количество активных лучей = индекс вершины стека
 
@@ -690,7 +692,7 @@ public class LumosChunkIlluminator
 	/// </summary>
 	private static ConcurrentDictionary<int, (float[][] dirs, int count)> sphereCache = new();
 
-	/// <summary>Выделяет кольцевой буфер лучей и предварительно прогревает кэш сфер.</summary>
+	/// <summary>Выделяет стек пула лучей и предварительно прогревает кэш сфер.</summary>
 	private void InitRayTracing()
 	{
 		rayPool = new LightRay[MAX_RAY_POOL_SIZE];
@@ -753,13 +755,15 @@ public class LumosChunkIlluminator
 		return points;
 	}
 
-	/// <summary>Сбрасывает кольцевой буфер для трассировки нового источника.</summary>
+	/// <summary>Обнуляет стек пула лучей перед трассировкой следующего источника.</summary>
 	private void ResetRayPool()
 	{
 		rayPoolTop = 0;
 	}
 
-	/// <summary>Добавляет луч в кольцевой буфер (молча отбрасывает, если буфер полон).</summary>
+	/// <summary>Кладёт луч на вершину стека пула. При переполнении молча отбрасывается НОВЫЙ луч:
+	/// под давлением первыми теряются самые свежие (глубина отражений), прямые лучи
+	/// уже лежат в стеке и не пропадают.</summary>
 	private void SpawnRay(float ox, float oy, float oz, float dx, float dy, float dz,
 		float energy, byte h, byte s, byte b, int bounce, int sourceId)
 	{
@@ -776,7 +780,8 @@ public class LumosChunkIlluminator
 		};
 	}
 
-	/// <summary>Извлекает старейший луч из кольцевого буфера.</summary>
+	/// <summary>Снимает самый свежий луч со стека (LIFO, а не «старейший»): отражения идут
+	/// сразу после родителя — обход в глубину ради локальности кэша (см. поле rayPool).</summary>
 	private LightRay PopRay()
 	{
 		return rayPool[--rayPoolTop];
@@ -1119,7 +1124,9 @@ public class LumosChunkIlluminator
 
 			if (cx != lastChunkX || cy != lastChunkY || cz != lastChunkZ)
 			{
-				// Убираем + currentDim * 1024 — чанки в кэше хранятся без смещения измерения
+				// cy уже включает смещение измерения (y — InternalY), поэтому ключ строится
+				// трёхаргументным ChunkIndex3D без прибавления currentDim * 1024.
+				// chunkCache заполняется по тому же правилу в TraceNearbyBlockLights.
 				long chunkKey = chunkProvider.ChunkIndex3D(cx, cy, cz);
 
 				cachedChunk = (chunkCache.TryGetValue(chunkKey, out var cached) ? cached : null) ?? chunkProvider.GetUnpackedChunkFast(cx, cy, cz, notRecentlyAccessed: true);
@@ -1375,7 +1382,8 @@ public class LumosChunkIlluminator
 
 	/// <summary>
 	/// Трассирует все ближайшие источники (прямые + отраженные лучи) в плоские плитки стейджинга.
-	/// Каждый источник обрабатывается полностью перед началом следующего.
+	/// Каждый источник обрабатывается полностью перед началом следующего; внутри источника
+	/// лучи обрабатываются LIFO-стеком (обход в глубину, см. PopRay).
 	/// </summary>
 	private void TraceNearbyBlockLights()
 	{
@@ -3199,7 +3207,7 @@ public class LumosChunkIlluminator
 	}
 
 	/// <summary>
-	/// Очищает все статические кэши (направления сфер Фибоначчи, collision boxes).
+	/// Очищает все статические кэши (направления сфер Фибоначчи и кэши свойств блоков по BlockId).
 	/// Вызывается при выгрузке мода/мира для освобождения памяти.
 	/// </summary>
 	public static void ClearCaches()
