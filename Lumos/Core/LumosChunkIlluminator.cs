@@ -115,8 +115,8 @@ public class LumosChunkIlluminator
 	/// <summary>Переиспользуемый буфер: снимок pendingDirtySpheres для одного сброса (flush).</summary>
 	private readonly List<DirtyLightSphere> dirtySphereBuffer = new(256);
 
-	/// <summary>Точное объединение всех "грязных" ячеек как глобальные индексы внутри региона (см. GlobalCellIndex). Заполняется в BuildDirtyLightCellSet, читается в CommitDirtyLightCells.</summary>
-	private readonly List<int> dirtyCellIndices = new(4096);
+	/// <summary>Точное объединение всех "грязных" ячеек как глобальные индексы внутри региона (см. GlobalCellIndex). Заполняется в BuildDirtyLightCellSet, читается в CommitDirtyLightCells. HashSet обязателен: он ограничивает память объёмом ОБЪЕДИНЕНИЯ сфер, а не суммой их объёмов — на List<int> перекрывающиеся сферы за один флаш раздували буфер до ~2,15 млрд ячеек и роняли игру ("Array dimensions exceeded supported range").</summary>
+	private readonly HashSet<long> dirtyCellIndices = new(4096);
 
 	/// <summary>Bounding box текущего "грязного" региона (в мировых координатах). Одновременно границы плоского стейджинга: ячейки за пределами не стейджируются, т.к. коммит читает только ячейки грязного набора.</summary>
 	private int dirtyMinX, dirtyMaxX, dirtyMinY, dirtyMaxY, dirtyMinZ, dirtyMaxZ;
@@ -2000,8 +2000,10 @@ public class LumosChunkIlluminator
 	{
 		int num = chunkSize;
 
-		foreach (int cellIndex in dirtyCellIndices)
+		foreach (long cellKey in dirtyCellIndices)
 		{
+			int cellIndex = (int)cellKey;
+
 			// Распаковываем глобальный индекс ячейки обратно в мировые координаты.
 			int rx = cellIndex % regionSX;
 			int rest = cellIndex / regionSX;
