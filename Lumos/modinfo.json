@@ -6,8 +6,8 @@
     "Tehtelev"
   ],
   "description": "Reworking the game's lighting system and fixing related bugs",
-  "Version": "1.1.8",
+  "Version": "1.2.0",
   "dependencies": {
-    "game": "1.22.0"
+    "game": "1.23.0-pre.4"
   }
 }
