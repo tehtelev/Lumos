@@ -13,10 +13,7 @@ using Vintagestory.Common.Database;
 
 namespace Lumos.Patches;
 
-/// <summary>
-/// Клиентская интеграция: заменяет ванильный ProcessLightingTask, откладывая
-/// SetChunkDirty до пакетного флаша Lumos (устраняет гонку и мерцание меша).
-/// </summary>
+/// <summary>Заменяет клиентский ProcessLightingTask и пакетирует SetChunkDirty.</summary>
 public static class ClientSystemRelightPatches
 {
     private sealed class BatchState
@@ -56,17 +53,17 @@ public static class ClientSystemRelightPatches
 
     private static readonly ConditionalWeakTable<ClientSystemRelight, BatchState> States = new();
 
-    private static readonly FieldInfo ChunkIlluminatorField = FindField(typeof(ClientSystemRelight), "chunkIlluminator");
-    private static readonly FieldInfo GameField = FindField(typeof(ClientSystemRelight), "game");
+    private static readonly FieldInfo? ChunkIlluminatorField = FindField(typeof(ClientSystemRelight), "chunkIlluminator");
+    private static readonly FieldInfo? GameField = FindField(typeof(ClientSystemRelight), "game");
 
-    private static FieldInfo FindField(Type type, string fieldName)
+    private static FieldInfo? FindField(Type? type, string fieldName)
     {
-        while (type != null)
+        while (type is not null)
         {
-            FieldInfo field = type.GetField(
+            FieldInfo? field = type.GetField(
                 fieldName,
                 BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-            if (field != null) return field;
+            if (field is not null) return field;
             type = type.BaseType;
         }
         return null;
@@ -74,28 +71,28 @@ public static class ClientSystemRelightPatches
 
     private static BatchState GetState(ClientSystemRelight instance) => States.GetOrCreateValue(instance);
 
-    private static ChunkIlluminator GetChunkIlluminator(ClientSystemRelight instance)
+    private static ChunkIlluminator? GetChunkIlluminator(ClientSystemRelight instance)
         => ChunkIlluminatorField?.GetValue(instance) as ChunkIlluminator;
 
-    private static ClientMain GetGame(ClientSystemRelight instance)
+    private static ClientMain? GetGame(ClientSystemRelight instance)
         => GameField?.GetValue(instance) as ClientMain;
 
-    private static LumosChunkIlluminator GetLumos(ClientSystemRelight instance)
+    private static LumosChunkIlluminator? GetLumos(ClientSystemRelight instance)
     {
-        ChunkIlluminator chunkIlluminator = GetChunkIlluminator(instance);
-        return chunkIlluminator == null ? null : LumosStateHolder.GetOrCreate(chunkIlluminator);
+        ChunkIlluminator? chunkIlluminator = GetChunkIlluminator(instance);
+        return chunkIlluminator is null ? null : LumosStateHolder.GetOrCreate(chunkIlluminator);
     }
 
     private static void AddReturnedChunks(BatchState state, FastSetOfLongs chunks, bool priority)
     {
-        if (chunks == null) return;
+        if (chunks is null) return;
         foreach (long chunkIndex in chunks)
             state.AddRegular(chunkIndex, priority);
     }
 
     private static void AddVanillaNeighbourDirtyChunks(BatchState state, ClientMain game, int x, int y, int z, bool priority)
     {
-        if (game?.WorldMap == null) return;
+        if (game?.WorldMap is null) return;
 
         long centerChunkIndex = game.WorldMap.ChunkIndex3D(new ChunkPos(x / 32, y / 32, z / 32));
         state.AddRegular(centerChunkIndex, priority);
@@ -117,10 +114,10 @@ public static class ClientSystemRelightPatches
         EntityPos playerPos,
         UpdateLightingTask task)
     {
-        ClientMain game = GetGame(instance);
-        LumosChunkIlluminator lumos = GetLumos(instance);
+        ClientMain? game = GetGame(instance);
+        LumosChunkIlluminator? lumos = GetLumos(instance);
 
-        if (game == null || game.WorldMap == null || lumos == null || task == null)
+        if (game is null || game.WorldMap is null || lumos is null || task is null)
             return;
 
         BatchState state = GetState(instance);
@@ -129,7 +126,7 @@ public static class ClientSystemRelightPatches
         int internalY = task.pos.InternalY;
         int z = task.pos.Z;
 
-        bool priority = playerPos != null && playerPos.SquareDistanceTo(x, internalY, z) < 2304f;
+        bool priority = playerPos is not null && playerPos.SquareDistanceTo(x, internalY, z) < 2304f;
 
         int oldAbsorb = 0;
         int newAbsorb = 0;
@@ -214,10 +211,10 @@ public static class ClientSystemRelightPatches
     {
         static void Postfix(ClientSystemRelight __instance)
         {
-            ClientMain game = GetGame(__instance);
-            LumosChunkIlluminator lumos = GetLumos(__instance);
+            ClientMain? game = GetGame(__instance);
+            LumosChunkIlluminator? lumos = GetLumos(__instance);
 
-            if (game == null || game.WorldMap == null || lumos == null)
+            if (game is null || game.WorldMap is null || lumos is null)
                 return;
 
             BatchState state = GetState(__instance);

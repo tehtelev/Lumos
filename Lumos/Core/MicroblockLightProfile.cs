@@ -8,10 +8,7 @@ using Vintagestory.GameContent;
 
 namespace Lumos.Core;
 
-/// <summary>
-/// Предвычисленный световой профиль конфигурации чизельного блока.
-/// Зависит только от формы (VoxelCuboids) и материалов (BlockIds), не от позиции в мире.
-/// </summary>
+/// <summary>Предвычисленный световой профиль чизельного блока.</summary>
 public struct MicroblockLightProfile
 {
     /// <summary>Эффективное поглощение света вдоль осей X, Y (солнечный), Z. Диапазон 0–32 (клампится до MAX_LIGHT_FOR_ABS).</summary>
@@ -19,23 +16,22 @@ public struct MicroblockLightProfile
     public byte EffectiveAbsY;
     public byte EffectiveAbsZ;
 
-    /// <summary>Доля занятости (0–255) для каждой оси. Вычисляется всегда, но в текущей
-    /// трассировке не читается — зарезервировано для будущих улучшений сэмплинга.</summary>
+    /// <summary>Доля вокселей с поглощением по каждой оси (0–255).</summary>
     public byte SolidityX;
     public byte SolidityY;
     public byte SolidityZ;
 
-    /// <summary>Общая объёмная доля занятых вокселей (0–255).</summary>
+    /// <summary>Доля вокселей с ненулевым поглощением (0–255).</summary>
     public byte VolumeFraction;
 
-    /// <summary>Средневзвешенное поглощение материалов (без учёта пустоты).</summary>
+    /// <summary>Сумма поглощения по кубоидам / число вокселей с поглощением.</summary>
     public byte AvgMaterialAbsorption;
 
     /// <summary>Доля открытости граней (0–255). Индексы: 0=N, 1=E, 2=S, 3=W, 4=U, 5=D.</summary>
     public byte FaceOpenness0, FaceOpenness1, FaceOpenness2;
     public byte FaceOpenness3, FaceOpenness4, FaceOpenness5;
 
-    /// <summary>Наличие сквозных отверстий хотя бы по одной оси (свет проходит без поглощения).</summary>
+    /// <summary>Есть колонна без поглощения хотя бы по одной оси.</summary>
     public bool HasThroughHoles;
 
     /// <summary>Минимальное поглощение среди всех материалов блока.</summary>
@@ -50,7 +46,7 @@ public struct MicroblockLightProfile
         _ => EffectiveAbsZ
     };
 
-    /// <summary>Возвращает долю занятости для указанной оси (0=X, 1=Y, 2=Z).</summary>
+    /// <summary>Возвращает долю вокселей с поглощением для оси (0=X, 1=Y, 2=Z).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte GetSolidityForAxis(int axisIndex) => axisIndex switch
     {
@@ -72,11 +68,7 @@ public struct MicroblockLightProfile
     };
 }
 
-/// <summary>
-/// Потокобезопасный кэш световых профилей чизельных блоков.
-/// Ключ — 64-битный хеш от геометрии и материалов.
-/// Общий для всего процесса, так как профиль не зависит от позиции или инстанса.
-/// </summary>
+/// <summary>Кэш световых профилей чизельных блоков.</summary>
 public static class MicroblockLightCache
 {
     /// <summary>Кэш профилей. Ключ — хеш геометрии и материалов.</summary>
@@ -84,13 +76,10 @@ public static class MicroblockLightCache
         concurrencyLevel: Environment.ProcessorCount,
         capacity: 1024);
 
-    /// <summary>Переиспользуемый потоко-локальный буфер для воксельного поглощения (16x16x16).</summary>
-    [ThreadStatic] private static byte[] tmpVoxelAbs;
+    /// <summary>Потоко-локальный буфер для воксельного поглощения (16×16×16).</summary>
+    [ThreadStatic] private static byte[]? tmpVoxelAbs;
 
-    /// <summary>
-    /// Возвращает кэшированный профиль или вычисляет и кэширует новый.
-    /// Вычисление происходит вне блокировок: при гонке потоков просто сохранится первый результат.
-    /// </summary>
+    /// <summary>Возвращает кэшированный профиль или вычисляет новый.</summary>
     public static MicroblockLightProfile GetOrCompute(
         BlockEntityMicroBlock microBE,
         IList<Block> blockTypes)
@@ -117,11 +106,7 @@ public static class MicroblockLightCache
         cache.Clear();
     }
 
-    /// <summary>
-    /// Вычисляет FNV-1a 64-битный хеш от воксельных кубоидов и ID материалов.
-    /// Детерминирован: одинаковая геометрия и материалы дают одинаковый хеш.
-    /// Использует CollectionsMarshal.AsSpan для прямого чтения внутреннего массива List без аллокаций.
-    /// </summary>
+    /// <summary>Вычисляет FNV-1a 64-битный хеш геометрии и материалов.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong ComputeHash(BlockEntityMicroBlock microBE)
     {
@@ -131,7 +116,7 @@ public static class MicroblockLightCache
         ulong hash = FNV_OFFSET;
 
         List<uint> cuboidsList = microBE.VoxelCuboids;
-        if (cuboidsList != null)
+        if (cuboidsList is not null)
         {
             Span<uint> cuboids = CollectionsMarshal.AsSpan(cuboidsList);
             foreach (var cub in cuboids)
@@ -142,7 +127,7 @@ public static class MicroblockLightCache
         }
 
         int[] blockIds = microBE.BlockIds;
-        if (blockIds != null)
+        if (blockIds is not null)
         {
             foreach (var id in blockIds)
             {
@@ -157,10 +142,7 @@ public static class MicroblockLightCache
     /// <summary>Потолок поглощения для колонки (MAX_BLOCK_LIGHT_LEVEL + 1 = 32).</summary>
     private const int MAX_LIGHT_FOR_ABS = 32;
 
-    /// <summary>
-    /// Вычисляет световой профиль из воксельных данных BlockEntity.
-    /// Сложность: O(16³) = 4096 итераций. Выполняется один раз для уникальной конфигурации.
-    /// </summary>
+    /// <summary>Вычисляет световой профиль из воксельных данных.</summary>
     private static MicroblockLightProfile ComputeProfile(
         BlockEntityMicroBlock microBE,
         IList<Block> blockTypes)
@@ -174,7 +156,7 @@ public static class MicroblockLightCache
         if (blockIds == null || cuboids == null || cuboids.Capacity == 0)
             return new MicroblockLightProfile();
 
-        // 1. Инициализация буфера и кэша поглощения материалов
+        // Инициализация буфера и кэша поглощения материалов
         byte[] matAbsCapped = new byte[blockIds.Length];
         byte[] matAbsRaw = new byte[blockIds.Length];
         byte minMatAbs = 255;
@@ -188,7 +170,7 @@ public static class MicroblockLightCache
             if (rawAbs < minMatAbs) minMatAbs = (byte)rawAbs;
         }
 
-        // 2. Растеризация кубоидов в воксельную сетку 16³
+        // Растеризация кубоидов в воксельную сетку 16³
         CuboidWithMaterial tmpCub = new CuboidWithMaterial();
         for (int ci = 0; ci < cuboids.Count; ci++)
         {
@@ -203,7 +185,7 @@ public static class MicroblockLightCache
                         voxelAbs[(y * 16 + z) * 16 + x] = cappedAbs;
         }
 
-        // 3. Подсчет общей статистики
+        // Подсчет общей статистики
         int occupiedCount = 0;
         int totalRawSum = 0;
 
@@ -221,7 +203,7 @@ public static class MicroblockLightCache
             totalRawSum += vol * raw;
         }
 
-        // 4. Расчет эффективного поглощения по осям (с учетом непрозрачных колонок)
+        // Расчет эффективного поглощения по осям (с учетом непрозрачных колонок)
         int[] colSumY = new int[256];  // колонки (x,z), суммируем по y
         int[] colSumX = new int[256];  // колонки (y,z), суммируем по x
         int[] colSumZ = new int[256];  // колонки (x,y), суммируем по z
@@ -277,7 +259,7 @@ public static class MicroblockLightCache
         byte effAbsX = (byte)Math.Min(MAX_LIGHT_FOR_ABS, totalEffX / 256);
         byte effAbsZ = (byte)Math.Min(MAX_LIGHT_FOR_ABS, totalEffZ / 256);
 
-        // 5. Расчет доли занятости (solidity) по осям
+        // Расчет доли занятости (solidity) по осям
         int[] colOccY = new int[256];
         int[] colOccX = new int[256];
         int[] colOccZ = new int[256];
@@ -306,7 +288,7 @@ public static class MicroblockLightCache
         byte solidityX = (byte)(sumOccX * 255 / 4096);
         byte solidityZ = (byte)(sumOccZ * 255 / 4096);
 
-        // 6. Расчет открытости граней (доля пустых вокселей на поверхности)
+        // Расчет открытости граней (доля пустых вокселей на поверхности)
         int openN = 0, openE = 0, openS = 0, openW = 0, openU = 0, openD = 0;
         for (int a = 0; a < 16; a++)
             for (int b = 0; b < 16; b++)
@@ -319,7 +301,7 @@ public static class MicroblockLightCache
                 if (voxelAbs[(15 * 16 + a) * 16 + b] == 0) openU++;
             }
 
-        // 7. Формирование итогового профиля
+        // Формирование итогового профиля
         MicroblockLightProfile profile;
         profile.EffectiveAbsX = effAbsX;
         profile.EffectiveAbsY = effAbsY;

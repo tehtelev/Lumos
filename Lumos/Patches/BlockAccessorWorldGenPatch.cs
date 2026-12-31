@@ -7,22 +7,7 @@ using Vintagestory.Common;
 
 namespace Lumos.Patches;
 
-/// <summary>
-/// Патч на BlockAccessorWorldGen.RunScheduledBlockLightUpdates.
-/// 
-/// Контекст:
-/// - Класс BlockAccessorWorldGen существует ТОЛЬКО на сервере (namespace Vintagestory.Server).
-/// - На клиенте типа нет, поэтому используем AccessTools.TypeByName() вместо typeof() —
-///   это безопасно вернёт null на клиенте, и Harmony пропустит патч без исключения.
-/// 
-/// Логика:
-/// 1. Достаём server из BlockAccessorWorldGen через reflection.
-/// 2. Из server достаём WorldMap → chunkIlluminatorWorldGen.
-/// 3. Получаем ServerMapChunk для (chunkx, chunkz).
-/// 4. Достаём список отложенных обновлений света (ScheduledBlockLightUpdates).
-/// 5. Передаём список в наш ProcessScheduledBlockLightUpdates.
-/// 6. Обнуляем список в ServerMapChunk, как это делает ванильный код.
-/// </summary>
+/// <summary>Передаёт отложенные обновления света серверного worldgen в Lumos.</summary>
 [HarmonyPatch]
 public static class BlockAccessorWorldGen_RunScheduled_Patch
 {
@@ -37,10 +22,7 @@ public static class BlockAccessorWorldGen_RunScheduled_Patch
     private static bool _reflectionResolved;
     private static bool _reflectionFailed;
 
-    /// <summary>
-    /// Harmony вызывает TargetMethod() чтобы узнать, какой метод патчить.
-    /// Возвращаем null если тип не найден (клиент) — Harmony пропустит патч.
-    /// </summary>
+    /// <summary>Возвращает метод патча или null, если тип не найден.</summary>
     static MethodBase? TargetMethod()
     {
         var type = AccessTools.TypeByName("Vintagestory.Server.BlockAccessorWorldGen");
@@ -53,10 +35,7 @@ public static class BlockAccessorWorldGen_RunScheduled_Patch
             [typeof(int), typeof(int)]);
     }
 
-    /// <summary>
-    /// Ленивая инициализация reflection-полей. Вызывается один раз при первом
-    /// срабатывании патча.
-    /// </summary>
+    /// <summary>Лениво разрешает reflection-поля патча.</summary>
     private static bool EnsureReflectionResolved(object blockAccessorInstance)
     {
         if (_reflectionResolved) return true;
@@ -66,35 +45,35 @@ public static class BlockAccessorWorldGen_RunScheduled_Patch
         {
             var bawgType = blockAccessorInstance.GetType();
 
-            // 1. private/internal поле "server" в BlockAccessorWorldGen
+            // private/internal поле "server" в BlockAccessorWorldGen
             _serverField = AccessTools.Field(bawgType, "server");
             if (_serverField == null)
                 throw new MissingFieldException(bawgType.FullName, "server");
 
-            // 2. Получаем тип ServerMain для дальнейшего reflection
+            // Получаем тип ServerMain для дальнейшего reflection
             var serverType = _serverField.FieldType;
 
-            // WorldMap — это property в ServerMain
+            // Ищем WorldMap как property в ServerMain.
             var worldMapProperty = AccessTools.Property(serverType, "WorldMap");
             if (worldMapProperty == null)
                 throw new MissingMemberException(serverType.FullName, "WorldMap");
             _worldMapField = worldMapProperty.GetGetMethod(nonPublic: true) as MethodInfo
                 ?? throw new MissingMethodException(serverType.FullName, "get_WorldMap");
 
-            // 3. chunkIlluminatorWorldGen — public поле в ServerWorldMap
+            // chunkIlluminatorWorldGen — public поле в ServerWorldMap
             // Получаем тип возвращаемого значения get_WorldMap
             var worldMapType = worldMapProperty.PropertyType;
             _illuminatorField = AccessTools.Field(worldMapType, "chunkIlluminatorWorldGen");
             if (_illuminatorField == null)
                 throw new MissingFieldException(worldMapType.FullName, "chunkIlluminatorWorldGen");
 
-            // 4. GetMapChunk(int, int) — override метод в BlockAccessorWorldGen
+            // GetMapChunk(int, int) — override метод в BlockAccessorWorldGen
             _getMapChunkMethod = AccessTools.Method(bawgType, "GetMapChunk",
                 [typeof(int), typeof(int)]);
             if (_getMapChunkMethod == null)
                 throw new MissingMethodException(bawgType.FullName, "GetMapChunk");
 
-            // 5. ScheduledBlockLightUpdates — публичное поле в ServerMapChunk
+            // ScheduledBlockLightUpdates — публичное поле в ServerMapChunk
             // Получаем тип из IMapChunk (возвращаемый тип GetMapChunk)
             var mapChunkType = _getMapChunkMethod.ReturnType;
             // Тип IMapChunk — это интерфейс, реальное поле в ServerMapChunk.
@@ -119,10 +98,7 @@ public static class BlockAccessorWorldGen_RunScheduled_Patch
         }
     }
 
-    /// <summary>
-    /// Prefix — полная замена метода RunScheduledBlockLightUpdates.
-    /// Возвращаем false, чтобы оригинальный метод НЕ вызывался.
-    /// </summary>
+    /// <summary>Обрабатывает отложенные обновления света и возвращает fallback.</summary>
     static bool Prefix(object __instance, int chunkx, int chunkz)
     {
         // Первая инициализация reflection
@@ -133,12 +109,12 @@ public static class BlockAccessorWorldGen_RunScheduled_Patch
             return true;
         }
 
-        // 1. Достаём map chunk
+        // Достаём map chunk
         var mapChunk = _getMapChunkMethod!.Invoke(__instance, [chunkx, chunkz]);
         if (mapChunk == null)
             return false; // нет чанка — ничего не делаем, пропускаем оригинал
 
-        // 2. Достаём список отложенных обновлений
+        // Достаём список отложенных обновлений
         var scheduledUpdates = _scheduledUpdatesField!.GetValue(mapChunk) as System.Collections.Generic.List<Vec4i>;
         if (scheduledUpdates == null || scheduledUpdates.Count == 0)
         {
@@ -147,7 +123,7 @@ public static class BlockAccessorWorldGen_RunScheduled_Patch
             return false;
         }
 
-        // 3. Достаём наш LumosChunkIlluminator через цепочку:
+        // Достаём наш LumosChunkIlluminator через цепочку:
         //    __instance.server → server.WorldMap → WorldMap.chunkIlluminatorWorldGen
         try
         {
@@ -161,18 +137,17 @@ public static class BlockAccessorWorldGen_RunScheduled_Patch
                 return true;
             }
 
-            // 4. Получаем нашу "тень" из хранилища
+            // Получаем нашу "тень" из хранилища
             var lumosIlluminator = LumosStateHolder.GetOrCreate(illuminator);
 
-            // 5. Вызываем наш метод обработки отложенных обновлений
+            // Вызываем наш метод обработки отложенных обновлений
             lumosIlluminator.ProcessScheduledBlockLightUpdates(scheduledUpdates);
         }
         catch
         {
-
         }
 
-        // 6. Очищаем список, как это делает ванильный код
+        // Очищаем список, как это делает ванильный код
         _scheduledUpdatesField.SetValue(mapChunk, null);
 
         return false; // не вызываем оригинальный метод

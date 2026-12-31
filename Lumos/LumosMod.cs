@@ -6,24 +6,16 @@ using Vintagestory.API.Common;
 
 namespace Lumos;
 
-/// <summary>
-/// Точка входа мода Lumos.
-/// Регистрирует все Harmony-патчи, которые подменяют логику ванильного ChunkIlluminator
-/// на наш LumosChunkIlluminator.
-/// </summary>
+/// <summary>Точка входа мода: регистрирует Harmony-патчи Lumos.</summary>
 public class LumosMod : ModSystem
 {
     private Harmony? _harmony;
 
-
-    /// <summary>
-    /// Применяем все Harmony-патчи при старте мода.
-    /// </summary>
+    /// <summary>Регистрирует Harmony-патчи при старте мода.</summary>
     public override void Start(ICoreAPI api)
     {
-        // Защита от двойного патчинга: Start может вызваться дважды
-        // (client + server в singleplayer) без Dispose между вызовами.
-        if (_harmony != null || Harmony.HasAnyPatches("lumos"))
+        // Start может вызваться повторно без Dispose.
+        if (_harmony is not null || Harmony.HasAnyPatches("lumos"))
         {
             return;
         }
@@ -32,8 +24,7 @@ public class LumosMod : ModSystem
 
         try
         {
-            // PatchAll() находит все типы в сборке с атрибутом [HarmonyPatch]
-            // и применяет их
+            // Применяем патчи текущей сборки.
             _harmony.PatchAll();
             api.Logger.Notification("[Lumos] All patches applied successfully.");
         }
@@ -42,24 +33,20 @@ public class LumosMod : ModSystem
             api.Logger.Error("[Lumos] Failed to apply patches: {0}", ex.ToString());
         }
     }
-    
 
-    /// <summary>
-    /// При выгрузке мода — снимаем все патчи, чтобы игра работала как раньше.
-    /// </summary>
+    /// <summary>Снимает патчи и очищает кэши при выгрузке мода.</summary>
     public override void Dispose()
     {
-        // 1. Очищаем кэши
+        // Очищаем кэши.
         LumosChunkIlluminator.ClearCaches();
 
-        // 2. Очищаем кэш профилей микроблоков
+        // Очищаем кэш профилей микроблоков.
         MicroblockLightCache.Clear();
 
-        // 3. Снимаем все Harmony-патчи, чтобы игра работала как раньше
+        // Снимаем Harmony-патчи.
         _harmony?.UnpatchAll("lumos");
         _harmony = null;
 
         base.Dispose();
-
     }
 }
