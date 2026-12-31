@@ -7,17 +7,10 @@ namespace Lumos.Patches;
 
 public static class DoorRelightPatches
 {
-    /// <summary>
-    /// Сентинель (фантомное) значение поглощения: реального блока с таким поглощением нет.
-    /// Передаётся в MarkAbsorptionChanged, чтобы триггернуть пересчёт света вокруг двери/люка.
-    /// </summary>
+    /// <summary>Фиктивное поглощение для пересчёта света вокруг двери или люка.</summary>
     public const int FAKE_BLOCKER_ABSORPTION = 33;
 
-    /// <summary>
-    /// Пробрасывает FAKE_BLOCKER_ABSORPTION через все позиции двери,
-    /// чтобы MarkAbsorptionChanged триггернул пересчёт света для всей области.
-    /// Двойные двери занимают 2 позиции — IterateOverEach проходит по обоим.
-    /// </summary>
+    /// <summary>Передаёт sentinel по позициям двери.</summary>
     private static void KickDoor(BEBehaviorDoor door)
     {
         if (door?.Api?.World == null || door.doorBh == null) return;
@@ -29,7 +22,7 @@ public static class DoorRelightPatches
         });
     }
 
-    /// <summary>Перекрытие состояния двери → пересчёт света вокруг.</summary>
+    /// <summary>Переключение двери → пересчёт света вокруг.</summary>
     [HarmonyPatch(typeof(BEBehaviorDoor), "ToggleDoorState")]
     public static class DoorTogglePatch
     {
@@ -45,7 +38,7 @@ public static class DoorRelightPatches
         public static void Postfix(BEBehaviorDoor __instance) => KickDoor(__instance);
     }
 
-    /// <summary>Удаление двери: если есть BE — пробрасываем поглощение; иначе ставим 0 (блок удалён).</summary>
+    /// <summary>Для двери передаёт sentinel; для удалённого блока сбрасывает поглощение.</summary>
     [HarmonyPatch(typeof(BlockBehaviorDoor), "OnBlockRemoved")]
     public static class DoorRemovePatch
     {
@@ -59,16 +52,14 @@ public static class DoorRelightPatches
 
     }
 
-    /// <summary>
-    /// То же, что KickDoor, но для люка (всегда 1 позиция).
-    /// </summary>
+    /// <summary>Передаёт sentinel в позицию люка.</summary>
     private static void KickTrapDoor(BEBehaviorTrapDoor trapdoor)
     {
         if (trapdoor?.Api?.World == null) return;
         trapdoor.Api.World.BlockAccessor.MarkAbsorptionChanged(0, FAKE_BLOCKER_ABSORPTION, trapdoor.Pos.Copy());
     }
 
-    /// <summary>Перекрытие люка → пересчёт света.</summary>
+    /// <summary>Переключение люка → пересчёт света.</summary>
     [HarmonyPatch(typeof(BEBehaviorTrapDoor), "ToggleDoorState")]
     public static class TrapDoorTogglePatch
     {
@@ -84,10 +75,7 @@ public static class DoorRelightPatches
         public static void Postfix(BEBehaviorTrapDoor __instance) => KickTrapDoor(__instance);
     }
 
-    /// <summary>
-    /// Удаление блока, который может быть люком.
-    /// Проверяем через BlockEntity, т.к. OnBlockRemoved вызывается и для других блоков.
-    /// </summary>
+    /// <summary>Пересчитывает свет при удалении люка.</summary>
     [HarmonyPatch(typeof(Block), "OnBlockRemoved")]
     public static class TrapDoorRemovePatch
     {

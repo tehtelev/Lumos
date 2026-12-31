@@ -12,28 +12,11 @@ using Vintagestory.API.Server;
 using Vintagestory.Client.NoObf;
 using Vintagestory.GameContent;
 
-
 namespace Lumos.Core;
 
-/// <summary>
-/// Трассируемый (ray-traced) осветитель блочного и солнечного света.
-///
-/// Улучшения по сравнению с ванильным ChunkIlluminator:
-/// - Трассировка лучей: прямой свет с однократным отражением
-///   (50% обычные блоки, 12% стекло, 18% жидкости).
-/// - Направленное поглощение: проверки маски твердости граней корректно обрабатывают
-///   плиты, ступени и объемные прозрачные блоки.
-/// - Обнуление солнечного света: UpdateSunLight корректно гасит "застрявший"
-///   солнечный свет в замкнутых пещерах и комнатах.
-/// - Учет микроблоков: блоки долота (BlockMicroBlock) разрешаются
-///   через BlockEntityMicroBlock вместо бессмысленных статических
-///   LightAbsorption / SideSolid (см. GetBlockAndAbsorption / GetSolidMask).
-/// - Буферизация солнечного света: предотвращает мерцание мобов и меша при пересчете
-///   за счет работы во временном массиве (staging) с последующим атомарным коммитом.
-/// </summary>
+/// <summary>Осветитель блочного и солнечного света с трассировкой лучей.</summary>
 public class LumosChunkIlluminator
 {
-	// ─── Константы ───────────────────────────────────────────────────────
 
 	/// <summary>Максимальный уровень блочного света (включительно).</summary>
 	private const int MAX_BLOCK_LIGHT_LEVEL = 31;
@@ -41,7 +24,6 @@ public class LumosChunkIlluminator
 	/// <summary>Дополнительный отступ (в блоках), добавляемый к радиусу "грязной" сферы.</summary>
 	private const int DIRTY_RADIUS_PADDING = 1;
 
-	// ─── Параметры мира и измерения ──────────────────────────────────────
 
 	/// <summary>Базовый уровень солнечного света для текущего измерения.</summary>
 	private ushort defaultSunLight;
@@ -52,7 +34,6 @@ public class LumosChunkIlluminator
 	/// <summary>Текущее измерение мира, используемое при упаковке позиций.</summary>
 	private int currentDim = 0;
 
-	// ─── Геометрия чанков ────────────────────────────────────────────────
 
 	/// <summary>Список всех блоков сервера, используемый для разрешения по ID.</summary>
 	private IList<Block> blockTypes;
@@ -77,19 +58,14 @@ public class LumosChunkIlluminator
 	/// <summary>Базовый аксессуар для чтения блоков (используется в трассировке).</summary>
 	private IBlockAccessor readBlockAccess;
 
-	// ─── Переиспользуемые временные позиции (избегают аллокации BlockPos) ─
 
 	private BlockPos tmpDiPos = new(0);
 	private BlockPos tmpPos = new(0);
 	private BlockPos tmpPos2 = new(0);
 	private BlockPos tmpPosDimensionAware = new(0);
 
-	// ─── Батчинг грязных регионов ────────────────────────────────────────
 
-	/// <summary>
-	/// Сферическая "грязная" область, добавляемая в очередь при установке/удалении/обновлении света.
-	/// Один вызов FlushPendingBlockLightUpdates() пересчитывает весь накопленный пакет.
-	/// </summary>
+	/// <summary>Граничная область, ожидающая пакетного пересчёта света.</summary>
 	private struct DirtyLightSphere
 	{
 		public int X;
@@ -115,10 +91,10 @@ public class LumosChunkIlluminator
 	/// <summary>Переиспользуемый буфер: снимок pendingDirtySpheres для одного сброса (flush).</summary>
 	private readonly List<DirtyLightSphere> dirtySphereBuffer = new(256);
 
-	/// <summary>Точное объединение всех "грязных" ячеек как глобальные индексы внутри региона (см. GlobalCellIndex). Заполняется в BuildDirtyLightCellSet, читается в CommitDirtyLightCells. HashSet обязателен: он ограничивает память объёмом ОБЪЕДИНЕНИЯ сфер, а не суммой их объёмов — на List<int> перекрывающиеся сферы за один флаш раздували буфер до ~2,15 млрд ячеек и роняли игру ("Array dimensions exceeded supported range").</summary>
+	/// <summary>Набор грязных ячеек текущего региона.</summary>
 	private readonly HashSet<long> dirtyCellIndices = new(4096);
 
-	/// <summary>Bounding box текущего "грязного" региона (в мировых координатах). Одновременно границы плоского стейджинга: ячейки за пределами не стейджируются, т.к. коммит читает только ячейки грязного набора.</summary>
+	/// <summary>Границы грязного региона и плоского стейджинга.</summary>
 	private int dirtyMinX, dirtyMaxX, dirtyMinY, dirtyMaxY, dirtyMinZ, dirtyMaxZ;
 
 	/// <summary>Размеры региона "грязной" области по каждой оси (в блоках).</summary>
@@ -127,7 +103,7 @@ public class LumosChunkIlluminator
 	/// <summary>Размеры сетки плиток стейджинга над регионом (плитка = 16³ ячеек).</summary>
 	private int tileGridX, tileGridY, tileGridZ;
 
-	/// <summary>Плоские плитки стейджинга: аллоцируются на каждый флаш, выдаются лениво при первом касании лучом ячейки внутри региона.</summary>
+	/// <summary>Плоские плитки стейджинга текущего флаша.</summary>
 	private LightTile[] stagingTiles = [];
 
 	/// <summary>Черновой буфер: измерения, присутствующие в очереди грязных сфер (группировка по измерениям во время Flush).</summary>
@@ -142,34 +118,18 @@ public class LumosChunkIlluminator
 	/// <summary>Защита от рекурсивного входа для FlushPendingBlockLightUpdates.</summary>
 	private bool isFlushingBlockLight;
 
-	// ─── Кэши свойств блоков ─────────────────────────────────────────────
 
-	/// <summary>
-	/// Флаг для каждого BlockId: "является ли это микроблоком долота?".
-	/// Позволяет использовать быстрый поиск в массиве вместо виртуальной проверки `is`.
-	/// </summary>
+	/// <summary>Кэш признака микроблока по BlockId.</summary>
 	private static bool[] isMicroblockCache;
 
-	/// <summary>
-	/// Флаг для каждого BlockId: "является ли это прокси-мультиблоком?".
-	/// Позволяет быстро отсекать мультиблоки без проверки `is`.
-	/// </summary>
+	/// <summary>Кэш признака прокси-мультиблока по BlockId.</summary>
 	private static bool[] isMultiblockCache;
 
-	/// <summary>
-	/// Флаг для каждого BlockId: "сам блок является дверью/люком?"
-	/// (по типу или поведению). Используется для быстрого отказа
-	/// в IsDoorBlock и позволяет избежать GetBlockEntity на воздухе/камне.
-	/// </summary>
+	/// <summary>Флаг для каждого BlockId: является ли блок дверью или люком.</summary>
 	private static bool[] isDoorCache;
 
-	// ─── Хелперы для микроблоков ─────────────────────────────────────────
 
-	/// <summary>
-	/// Строит упакованную битовую маску твердости граней (биты 0..5 = BlockFacing.Index).
-	/// Для микроблоков читает предварительно вычисленный MicroblockLightProfile.
-	/// Для обычных блоков использует статический Block.SideSolid.
-	/// </summary>
+	/// <summary>Строит битовую маску твёрдых граней блока или микроблока.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private int GetSolidMask(Block block, BlockEntityMicroBlock microBE)
 	{
@@ -199,7 +159,6 @@ public class LumosChunkIlluminator
 		return m;
 	}
 
-	// ─── Стейджинг солнечного света (предотвращает мерцание рендера) ─────
 
 	/// <summary>Временные массивы для пересчета солнечного света по ключу чанка.</summary>
 	private readonly Dictionary<long, byte[]> currentSunStaging = new(64);
@@ -239,11 +198,7 @@ public class LumosChunkIlluminator
 		return new byte[chunkSize * chunkSize * chunkSize];
 	}
 
-	/// <summary>
-	/// Разрешает эффективный блок, его базовое поглощение и опциональный
-	/// BlockEntityMicroBlock для заданного индекса внутри чанка.
-	/// Обрабатывает твердый слой, оверлей жидкости и микроблоки долота.
-	/// </summary>
+	/// <summary>Возвращает блок, поглощение и микроблок для позиции.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private void GetBlockAndAbsorption(
 		IWorldChunk chunk,
@@ -258,7 +213,7 @@ public class LumosChunkIlluminator
 
 		microBE = null;
 
-		// ШАГ 1: Определяем блок (приоритет у твердого слоя, fallback на жидкость)
+		// Определяем блок: приоритет у твердого слоя, fallback на жидкость
 		if (solidId >= blockTypes.Count || fluidId >= blockTypes.Count)
 		{
 			block = null;
@@ -268,7 +223,7 @@ public class LumosChunkIlluminator
 			block = blockTypes[solidId != 0 ? solidId : fluidId];
 		}
 
-		// ШАГ 2: Считаем поглощение
+		// Считаем поглощение
 		if (isMicroblockCache[solidId])
 		{
 			microBE = chunk.GetLocalBlockEntityAtBlockPos(pos) as BlockEntityMicroBlock;
@@ -316,16 +271,10 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	// ─── Стейджинг света на основе словаря 
 
 	#region Light staging
 
-	/// <summary>
-	/// Стейджинг накопленных вкладов источников света для одной ячейки (позиции).
-	/// Используется как переполнение плоских плиток для ячеек, где больше INLINE_SOURCE_CAPACITY
-	/// различных источников; экземпляры живут в lsabPool между флашами.
-	/// Динамический список — нет жесткого лимита на количество перекрывающихся источников.
-	/// </summary>
+	/// <summary>Хранит источники света для одной ячейки.</summary>
 	public class LightSourcesAtBlock
 	{
 		public int[] srcIds;
@@ -334,11 +283,7 @@ public class LumosChunkIlluminator
 
 		public LightSourcesAtBlock() { srcIds = new int[4]; levels = new byte[4]; }
 
-		/// <summary>
-		/// Сбрасывает запись для переиспользования из пула. Массивы также обнуляются целиком:
-		/// экземпляры живут в lsabPool между флашами, и устаревшие srcIds/levels в слотх
-		/// за пределами count не должны нигде читаться (см. комментарий в AddOrUpdate).
-		/// </summary>
+		/// <summary>Сбрасывает запись пула источников.</summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public void Reset()
 		{
@@ -347,15 +292,7 @@ public class LumosChunkIlluminator
 			Array.Clear(levels, 0, levels.Length);
 		}
 
-		/// <summary>
-		/// Добавляет или обновляет вклад источника (хранится max level на источник).
-		/// ВАЖНО: слоты с индексом >= count читать и писать нельзя. Старая развёрнутая
-		/// версия проверяла "srcIds[1] == srcId" при count==1 (и srcIds[2] при count==2)
-		/// ДО записи — в пуленных экземплярах там оставались устаревшие srcId прошлых
-		/// флашей. Ложное совпадение записывало уровень в невидимый слот и молча теряло
-		/// вклад источника: ячейки, где этот источник был самым ярким, темнели —
-		/// "невозможные тени" между двумя источниками света после установки блоков.
-		/// </summary>
+		/// <summary>Добавляет или обновляет источник света в ячейке.</summary>
 		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public void AddOrUpdate(int srcId, byte level)
 		{
@@ -383,7 +320,6 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	// ─── Плоские плитки стейджинга: вместо словаря на ячейку — массивы по региону «грязной» области ───
 
 	private const int TILE_SHIFT = 4;
 	private const int TILE_SIZE = 1 << TILE_SHIFT;                    // 16
@@ -399,11 +335,7 @@ public class LumosChunkIlluminator
 	/// <summary>Максимум плиток, хранимых в пуле между флашами (ограничение памяти пула).</summary>
 	private const int TILE_POOL_CAPACITY = 64;
 
-	/// <summary>
-	/// Плитка плоских массивов стейджинга (16³ ячеек) на время одного флаша.
-	/// Арендуется из tilePool лениво при первом касании лучом ячейки внутри "грязного" региона.
-	/// Все чтения/записи ограничены Counts/BlockValid; данные за пределами count не читаются.
-	/// </summary>
+	/// <summary>Плитка стейджинга для 16³ ячеек.</summary>
 	private sealed class LightTile
 	{
 		/// <summary>Идентификаторы источников, страйд INLINE_SOURCE_CAPACITY на ячейку.</summary>
@@ -424,16 +356,13 @@ public class LumosChunkIlluminator
 	/// <summary>Пул переиспользуемых плиток (Zero-GC между флашами).</summary>
 	private readonly Stack<LightTile> tilePool = new(TILE_POOL_CAPACITY);
 
-	/// <summary>Переполнение стейджинга: ячейки, где больше INLINE_SOURCE_CAPACITY различных источников. Ключ — глобальный индекс ячейки внутри региона (см. GlobalCellIndex).</summary>
+	/// <summary>Переполнение стейджинга по глобальному индексу ячейки.</summary>
 	private readonly Dictionary<int, LightSourcesAtBlock> overflowStaging = new(256);
 
 	/// <summary>Пул переиспользуемых экземпляров LightSourcesAtBlock (переполнение стейджинга).</summary>
 	private Stack<LightSourcesAtBlock> lsabPool = new(256);
 
-	/// <summary>
-	/// Упаковывает три знаковые 21-битные координаты в один long.
-	/// Диапазон по каждой оси: [-1 048 576, +1 048 575].
-	/// </summary>
+	/// <summary>Упаковывает координаты; из dim в long попадает только бит 0.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private static long PackPos(int x, int y, int z, int dim = 0)
 	{
@@ -452,7 +381,7 @@ public class LumosChunkIlluminator
 	private static int LocalCellIndex(int rx, int ry, int rz) =>
 		((((ry & TILE_MASK) << TILE_SHIFT) | (rz & TILE_MASK)) << TILE_SHIFT) | (rx & TILE_MASK);
 
-	/// <summary>Возвращает плитку, покрывающую ячейку с регионально-относительными координатами; при первом касании арендуется из пула.</summary>
+	/// <summary>Возвращает или арендует плитку для ячейки.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private LightTile RentOrGetTile(int rx, int ry, int rz)
 	{
@@ -472,10 +401,7 @@ public class LumosChunkIlluminator
 	private int GlobalCellIndex(int x, int y, int z) =>
 		((y - dirtyMinY) * regionSZ + (z - dirtyMinZ)) * regionSX + (x - dirtyMinX);
 
-	/// <summary>
-	/// Закэшированный результат GetBlockAndAbsorption и GetRayCollisionBoxes для одной позиции.
-	/// Живет только в пределах одного вызова TraceNearbyBlockLights.
-	/// </summary>
+	/// <summary>Кэш блока и поглощения для одной позиции.</summary>
 	private struct BlockLookupCacheEntry
 	{
 		public Block Block;
@@ -485,29 +411,13 @@ public class LumosChunkIlluminator
 		public bool HasCollisionBoxes;
 	}
 
-	/// <summary>
-	/// Резервный кэш "позиция → (блок, поглощение, microBE)" для ячеек ВНЕ региона "грязной" области
-	/// (пограничные лучи всё равно могут их пересекать). Ячейки внутри региона кэшируются в плоских
-	/// плитках (LightTile.Blocks) — без хеширования упакованных ключей.
-	/// Заполняется лениво в GetBlockAndAbsorptionCached, чистится в TraceNearbyBlockLights.
-	/// </summary>
+	/// <summary>Кэш блоков вне области пересчёта.</summary>
 	private readonly Dictionary<long, BlockLookupCacheEntry> blockLookupCache = new(8192);
 
-	/// <summary>
-	/// Кэш распакованных чанков, заполняемый в LoadSourcesIntersectingDirtySpheres
-	/// и используемый ProcessRay. Устраняет повторяющиеся Dictionary lookups и lock-конкуренцию.
-	/// </summary>
+	/// <summary>Кэш распакованных чанков.</summary>
 	private readonly Dictionary<long, IWorldChunk> chunkCache = new(4096);
 
-	/// <summary>
-	/// Кэширующая обёртка над GetBlockAndAbsorption. Безопасна в пределах одного прохода
-	/// трассировки блочного света, так как живой chunk.Data не модифицируется во время
-	/// трассировки (см. комментарий в FlushPendingBlockLightUpdates) — а значит результат
-	/// для конкретной позиции не может измениться до следующего Clear().
-	/// Ячейки внутри региона кэшируются в плоской плитке (tile, localIndex) — без хеширования
-	/// упакованных ключей; ячейки вне региона откатываются к blockLookupCache по упакованному
-	/// ключу (пограничные лучи всё равно могут их пересекать).
-	/// </summary>
+	/// <summary>Кэширует результат GetBlockAndAbsorption.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private void GetBlockAndAbsorptionCached(
 		IWorldChunk chunk,
@@ -595,11 +505,7 @@ public class LumosChunkIlluminator
 	}
 
 
-	/// <summary>
-	/// Сбрасывает стейджинг текущего флаша: плитки возвращаются в пул, переполнение — в lsabPool.
-	/// Counts/BlockValid обнуляются (они гейтят все чтения); SrcIds/Levels за пределами count никогда не читаются,
-	/// поэтому не очищаются. Массивы Blocks обнуляются, чтобы отпустить ссылки Block/BE/Cuboidf для GC.
-	/// </summary>
+	/// <summary>Возвращает стейджинг в пул.</summary>
 	private void RecycleStaging()
 	{
 		foreach (LightTile tile in usedTiles)
@@ -623,7 +529,6 @@ public class LumosChunkIlluminator
 
 	#endregion
 
-	// ─── Ближайшие источники света (массивы структур, Zero-GC) ───────────
 
 	#region Nearby sources
 
@@ -641,7 +546,6 @@ public class LumosChunkIlluminator
 
 	#endregion
 
-	// ─── Легковесная структура позиции (для BFS) ─────────────────────────
 
 	/// <summary>Легковесная структура позиции (для BFS).</summary>
 	private struct FastBlockPos
@@ -653,7 +557,6 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	// ─── Система трассировки лучей ───────────────────────────────────────
 
 	#region Ray Tracing
 
@@ -668,9 +571,7 @@ public class LumosChunkIlluminator
 		public int SourceId;
 	}
 
-	/// <summary>Стек фиксированного размера для активных лучей (push/pop на вершине, LIFO).
-	/// Отражения обрабатываются в порядке обхода в глубину — сразу после луча-родителя,
-	/// что даёт лучшую локальность кэша плиток стейджинга, кэша блоков и данных чанков.</summary>
+	/// <summary>Стек активных лучей; обход в глубину.</summary>
 	private LightRay[] rayPool;
 	private int rayPoolTop; // количество активных лучей = индекс вершины стека
 
@@ -686,10 +587,7 @@ public class LumosChunkIlluminator
 	/// <summary>Шаг квантования радиуса для кэша сфер.</summary>
 	private const int RADIUS_BUCKET_STEP = 2;
 
-	/// <summary>
-	/// Потокобезопасный кэш: квантованный радиус → (массив направлений, фактическое количество точек).
-	/// Общий для всех экземпляров осветителя.
-	/// </summary>
+	/// <summary>Кэш направлений сферы по радиусу.</summary>
 	private static ConcurrentDictionary<int, (float[][] dirs, int count)> sphereCache = new();
 
 	/// <summary>Выделяет стек пула лучей и предварительно прогревает кэш сфер.</summary>
@@ -761,9 +659,7 @@ public class LumosChunkIlluminator
 		rayPoolTop = 0;
 	}
 
-	/// <summary>Кладёт луч на вершину стека пула. При переполнении молча отбрасывается НОВЫЙ луч:
-	/// под давлением первыми теряются самые свежие (глубина отражений), прямые лучи
-	/// уже лежат в стеке и не пропадают.</summary>
+	/// <summary>Добавляет луч в стек пула.</summary>
 	private void SpawnRay(float ox, float oy, float oz, float dx, float dy, float dz,
 		float energy, byte h, byte s, byte b, int bounce, int sourceId)
 	{
@@ -780,19 +676,14 @@ public class LumosChunkIlluminator
 		};
 	}
 
-	/// <summary>Снимает самый свежий луч со стека (LIFO, а не «старейший»): отражения идут
-	/// сразу после родителя — обход в глубину ради локальности кэша (см. поле rayPool).</summary>
+	/// <summary>Извлекает самый свежий луч (LIFO).</summary>
 	private LightRay PopRay()
 	{
 		return rayPool[--rayPoolTop];
 	}
 
-	// ─── Предвычисленные таблицы отражений ───────────────────────────────
 
-	/// <summary>
-	/// cos(θᵢ) / sin(θᵢ) по золотому углу — не зависят от фактического количества лучей.
-	/// Убирает Math.Cos/Sin из горячего пути SpawnReflectionRays.
-	/// </summary>
+	/// <summary>Предвычисленные синус и косинус углов отражения.</summary>
 	private static readonly float[] reflCosTheta = new float[REFLECTION_RAYS_COUNT];
 	private static readonly float[] reflSinTheta = new float[REFLECTION_RAYS_COUNT];
 
@@ -811,10 +702,7 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	/// <summary>
-	/// Адаптивное количество лучей отражения: слабые отражения получают меньше лучей
-	/// (экономит плотность сэмплинга), сильные сохраняют плотную полусферу.
-	/// </summary>
+	/// <summary>Рассчитывает число лучей отражения по энергии.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private static int CalcReflectionRayCount(float reflectedEnergy)
 	{
@@ -826,10 +714,7 @@ public class LumosChunkIlluminator
 			(int)((REFLECTION_RAYS_COUNT - MIN_REFLECTION_RAYS) * t);
 	}
 
-	/// <summary>
-	/// Создает полусферу лучей диффузного отражения вокруг нормали попадания.
-	/// Использует закон косинусов Ламберта для взвешивания энергии.
-	/// </summary>
+	/// <summary>Создаёт полусферу лучей отражения.</summary>
 	private void SpawnReflectionRays(float x, float y, float z,
 		float normalX, float normalY, float normalZ,
 		float energy, byte h, byte s, byte b, int sourceId)
@@ -890,10 +775,7 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	/// <summary>
-	/// Возвращает процент отражательной способности для типа блока.
-	/// Стекло: 12%, жидкости: 18%, все остальное: 50% (диффузное).
-	/// </summary>
+	/// <summary>Возвращает reflectivity блока.</summary>
 	private static int GetReflectivity(Block block)
 	{
 		if (block is null)
@@ -915,10 +797,7 @@ public class LumosChunkIlluminator
 
 
 
-	/// <summary>
-	/// Возвращает CollisionBoxes блока в мировых координатах пересчёта не требующих runtime-проверок вида.
-	/// Корректно резолвит мультиблоки — верхние/боковые части дверей и т.п.
-	/// </summary>
+	/// <summary>Возвращает коллизионные ящики блока.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private Cuboidf[] GetRayCollisionBoxes(Block block, BlockPos pos)
 	{
@@ -949,10 +828,7 @@ public class LumosChunkIlluminator
 		return block.GetCollisionBoxes(readBlockAccess, pos);
 	}
 
-	/// <summary>
-	/// Проверяет, пересекает ли отрезок [start, end] хотя бы один из уже полученных
-	/// CollisionBox блока. Устойчив к лучам, параллельным осям координат.
-	/// </summary>
+	/// <summary>Проверяет пересечение отрезка с коллизионными ящиками.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private static bool SegmentIntersectsBoxes(
 		Cuboidf[] boxes, BlockPos pos,
@@ -1041,10 +917,7 @@ public class LumosChunkIlluminator
 		return false;
 	}
 
-	/// <summary>
-	/// Обрабатывает один луч: выполняет DDA-обход вокселей (Amanatides & Woo),
-	/// применяет поглощение и генерирует отражения при ударе о непрозрачную поверхность.
-	/// </summary>
+	/// <summary>Трассирует один луч и применяет поглощение.</summary>
 	private void ProcessRay(LightRay ray)
 	{
 		float posX = ray.OriginX;
@@ -1380,11 +1253,7 @@ public class LumosChunkIlluminator
 		return lsab;
 	}
 
-	/// <summary>
-	/// Трассирует все ближайшие источники (прямые + отраженные лучи) в плоские плитки стейджинга.
-	/// Каждый источник обрабатывается полностью перед началом следующего; внутри источника
-	/// лучи обрабатываются LIFO-стеком (обход в глубину, см. PopRay).
-	/// </summary>
+	/// <summary>Трассирует источники света в стейджинг.</summary>
 	private void TraceNearbyBlockLights()
 	{
 		RecycleStaging();
@@ -1461,17 +1330,13 @@ public class LumosChunkIlluminator
 
 	#endregion
 
-	// ─── Инициализация ───────────────────────────────────────────────────
 
 	public LumosChunkIlluminator()
 	{
 		// Пусто — реальная инициализация происходит в InitFromVanillaConstructor / InitForWorld
 	}
 
-	/// <summary>
-	/// Вызывается из постфикс-патча конструктора ChunkIlluminator.
-	/// Копирует параметры оригинального конструктора и выделяет массивы.
-	/// </summary>
+	/// <summary>Инициализирует осветитель из конструктора vanilla.</summary>
 	public void InitFromVanillaConstructor(
 		IChunkProvider chunkProvider, IBlockAccessor readBlockAccess, int chunkSize)
 	{
@@ -1495,10 +1360,7 @@ public class LumosChunkIlluminator
 		InitRayTracing();
 	}
 
-	/// <summary>
-	/// Вызывается из постфикс-патча InitForWorld.
-	/// Строит кэши для каждого BlockId и сохраняет размеры мира.
-	/// </summary>
+	/// <summary>Инициализирует кэши и размеры мира.</summary>
 	public void InitForWorld(IList<Block> blockTypes, ushort defaultSunLight,
 		int mapsizex, int mapsizey, int mapsizez)
 	{
@@ -1530,12 +1392,8 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	// ─── Публичный API: установка / удаление блочного света ──────────────
 
-	/// <summary>
-	/// Регистрирует новый источник света и ставит в очередь "грязную" сферу.
-	/// Фактический пересчет откладывается до FlushPendingBlockLightUpdates.
-	/// </summary>
+	/// <summary>Регистрирует источник блочного света.</summary>
 	public FastSetOfLongs PlaceBlockLight(
 		byte[] lightHsv, int posX, int posY, int posZ)
 	{
@@ -1561,9 +1419,7 @@ public class LumosChunkIlluminator
 		return result;
 	}
 
-	/// <summary>
-	/// Удаляет источник света и ставит в очередь "грязную" сферу для очистки.
-	/// </summary>
+	/// <summary>Удаляет источник блочного света.</summary>
 	public FastSetOfLongs RemoveBlockLight(
 		byte[] oldLightHsv, int posX, int posY, int posZ)
 	{
@@ -1593,11 +1449,7 @@ public class LumosChunkIlluminator
 		return result;
 	}
 
-	/// <summary>
-	/// Обрабатывает изменение прозрачности (старое против нового поглощения).
-	/// Ставит в очередь сферу максимального радиуса, так как изменение может как
-	/// удалить существующий свет, так и открыть ранее заблокированный источник.
-	/// </summary>
+	/// <summary>Обновляет свет при изменении поглощения.</summary>
 	public FastSetOfLongs UpdateBlockLight(
 		int oldLightAbsorb, int newLightAbsorb,
 		int posX, int posY, int posZ)
@@ -1615,10 +1467,7 @@ public class LumosChunkIlluminator
 		return result;
 	}
 
-	/// <summary>
-	/// Ставит в очередь "грязную" сферу и немедленно сбрасывает пакет.
-	/// Используется FullRelight и внешними вызовами, которым нужны синхронные результаты.
-	/// </summary>
+	/// <summary>Ставит область в очередь и сразу пересчитывает свет.</summary>
 	public void UpdateLightAt(
 		int range, int posX, int posY, int posZ,
 		FastSetOfLongs touchedChunks)
@@ -1634,21 +1483,8 @@ public class LumosChunkIlluminator
 			touchedChunks.Add(chunkIndex);
 	}
 
-	// ─── Поглощение ──────────────────────────────────────────────────────
 
-	/// <summary>
-	/// Вычисляет эффективное поглощение света для луча, падающего на грань блока.
-	/// Микроблоки: возвращает поглощение для конкретной оси из предрасчитанного профиля.
-	/// Двери: направленная проверка через CollisionBoxes (собственный baseAbsorption
-	/// в JSON равен 0, поэтому при попадании поглощение форсируется до максимума).
-	/// Направленный тест по коробкам НЕ применяется к обычным блокам: пробный отрезок
-	/// идёт вдоль одной оси через центр блока и корректно различает "закрыто/открыто"
-	/// только для геометрии типа "дверь" (тонкая перпендикулярно направлению, почти
-	/// полностью занимает грань). Для плит/ступеней (геометрия занимает лишь часть
-	/// блока вдоль тестируемой оси) такой пробник всегда пересекает бокс независимо
-	/// от направления и ломает направленность — поэтому для них используется
-	/// solidMask/SideIsSolid, который корректно учитывает конкретную грань.
-	/// </summary>
+	/// <summary>Поглощение для луча: профиль микроблока, CollisionBoxes для дверей, geometryHit и грани для обычных блоков.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private float GetEffectiveAbsorption(
 		Block block, int baseAbsorption, BlockFacing dir,
@@ -1741,7 +1577,6 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	// ─── Хелперы чанков ──────────────────────────────────────────────────
 
 	/// <summary>Возвращает распакованный чанк, содержащий заданную мировую позицию.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1759,7 +1594,6 @@ public class LumosChunkIlluminator
 		return (posY % chunkSize * chunkSize + posZ % chunkSize) * chunkSize + posX % chunkSize;
 	}
 
-	// ─── Внутренняя механика батчинга ────────────────────────────────────
 
 	/// <summary>Добавляет (или объединяет) "грязную" сферу для следующего сброса.</summary>
 	private void QueueDirtyLightSphere(int posX, int posY, int posZ, int lightRadius)
@@ -1786,10 +1620,7 @@ public class LumosChunkIlluminator
 		pendingDirtySpheres.Add(key, new DirtyLightSphere(posX, posY, posZ, radius) { Dim = sphereDim });
 	}
 
-	/// <summary>
-	/// Сканирует все чанки, источники света которых могут пересекать "грязную" область,
-	/// и заполняет массивы ближайших источников (nearbyLightSourcesArray / nearbyH/S/B).
-	/// </summary>
+	/// <summary>Находит источники, пересекающие грязные сферы.</summary>
 	private void LoadSourcesIntersectingDirtySpheres(List<DirtyLightSphere> spheres)
 	{
 		nearbyCount = 0;
@@ -1929,12 +1760,7 @@ public class LumosChunkIlluminator
 		return true;
 	}
 
-	/// <summary>
-	/// Вычисляет упакованное значение блочного света из всех вкладов источников,
-	/// накопленных в стейджинге для одной ячейки. Не затрагивает chunk.Lighting.
-	/// Формат упаковки: [0..4] Brightness, [5..9] Hue, [10..15] Saturation.
-	/// srcIds/levels — плоские массивы плитки или переполнения; slotOffset — смещение первого элемента ячейки.
-	/// </summary>
+	/// <summary>Упаковывает блочный свет из источников ячейки.</summary>
 	private int CalculatePackedLight(int[] srcIds, int slotOffset, byte[] levels, int lightCount)
 	{
 		if (lightCount <= 0)
@@ -1989,11 +1815,7 @@ public class LumosChunkIlluminator
 		return (maxLevel << 5) | (mixedHue << 10) | (mixedSaturation << 16);
 	}
 
-	/// <summary>
-	/// Фиксирует полностью рассчитанный стейджинг-результат в chunk.Lighting.
-	/// Это ЕДИНСТВЕННЫЙ метод в пути пакетного блочного света, который пишет
-	/// новые значения BlockLight в живое состояние мира.
-	/// </summary>
+	/// <summary>Фиксирует рассчитанный стейджинг-результат в chunk.Lighting.</summary>
 	private void CommitDirtyLightCells(
 		FastSetOfLongs touchedChunks,
 		Dictionary<long, IWorldChunk> modifiedChunks)
@@ -2058,11 +1880,7 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	/// <summary>
-	/// Строит точный набор "грязных" ячеек (глобальные индексы внутри региона) из всех "грязных" сфер.
-	/// Использует отсечение по уравнению сферы для каждой оси для плотного прилегания.
-	/// Первый проход считает bbox региона и выделяет сетку плиток стейджинга, второй — заполняет ячейки.
-	/// </summary>
+	/// <summary>Строит набор ячеек грязной области.</summary>
 	private void BuildDirtyLightCellSet(List<DirtyLightSphere> spheres)
 	{
 		dirtyCellIndices.Clear();
@@ -2152,11 +1970,7 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	/// <summary>
-	/// Вычисляет и фиксирует один полный пакет блочного света.
-	/// Живые массивы Lighting НЕ очищаются перед трассировкой, поэтому игрок
-	/// продолжает видеть предыдущее валидное освещение во время расчета лучей.
-	/// </summary>
+	/// <summary>Вычисляет и фиксирует пакет блочного света.</summary>
 	public FastSetOfLongs FlushPendingBlockLightUpdates()
 	{
 		FastSetOfLongs touchedChunks = [];
@@ -2205,19 +2019,19 @@ public class LumosChunkIlluminator
 					spheres = dimGroupScratch;
 				}
 
-				// 1. Строим объединение "грязных" ячеек (живые данные не изменены)
+				// Строим объединение "грязных" ячеек (живые данные не изменены)
 				BuildDirtyLightCellSet(spheres);
 
 				if (dirtyCellIndices.Count == 0)
 					continue;
 
-				// 2. Находим все источники, влияющие на "грязную" область
+				// Находим все источники, влияющие на "грязную" область
 				LoadSourcesIntersectingDirtySpheres(spheres);
 
-				// 3. Дорогостоящий этап: трассировка в стейджинг (chunk.Lighting не тронут)
+				// Дорогостоящий этап: трассировка в стейджинг (chunk.Lighting не тронут)
 				TraceNearbyBlockLights();
 
-				// 4. Быстрый этап: фиксация полного результата
+				// Быстрый этап: фиксация полного результата
 				CommitDirtyLightCells(touchedChunks, modifiedChunks);
 			}
 
@@ -2236,12 +2050,8 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	// ─── Полный пересчет (Full relight) ──────────────────────────────────
 
-	/// <summary>
-	/// Полный пересчет солнечного и блочного света в кубической области.
-	/// Расширяется на один чанк в каждом направлении для корректного потока на границах.
-	/// </summary>
+	/// <summary>Полный пересчёт солнечного и блочного света.</summary>
 	public void FullRelight(BlockPos minPos, BlockPos maxPos)
 	{
 		int num = chunkSize;
@@ -2328,12 +2138,8 @@ public class LumosChunkIlluminator
 			value?.MarkModified();
 	}
 
-	// ─── Солнечный свет ──────────────────────────────────────────────────
 
-	/// <summary>
-	/// Прямой солнечный свет: проход сверху вниз по колонкам с учетом поглощения блоков.
-	/// Работает со стейджинг-буфером для предотвращения мерцания.
-	/// </summary>
+	/// <summary>Прямой солнечный свет по колонкам.</summary>
 	public void Sunlight(IWorldChunk[] chunks, int chunkX, int chunkY, int chunkZ, int dim)
 	{
 		tmpPosDimensionAware.SetDimension(dim);
@@ -2398,10 +2204,7 @@ public class LumosChunkIlluminator
 		}
 	}
 
-	/// <summary>
-	/// Горизонтальное распространение солнечного света (BFS) внутри колонки чанков.
-	/// Находит перепады освещения между соседними блоками и добавляет их в стек для BFS.
-	/// </summary>
+	/// <summary>Горизонтальное распространение солнечного света.</summary>
 	public void SunlightFlood(IWorldChunk[] chunks, int chunkX, int chunkY, int chunkZ)
 	{
 		int num = chunkSize;
@@ -2449,10 +2252,7 @@ public class LumosChunkIlluminator
 		SpreadSunLightInColumn(stack, chunks);
 	}
 
-	/// <summary>
-	/// Обмен солнечным светом через горизонтальные границы чанков (4 направления).
-	/// Обрабатывает переходы света между соседними чанками, учитывая направленное поглощение.
-	/// </summary>
+	/// <summary>Обмен солнечным светом между чанками.</summary>
 	public byte SunLightFloodNeighbourChunks(IWorldChunk[] curChunks, int chunkX, int chunkY, int chunkZ, int dimension)
 	{
 		tmpPosDimensionAware.SetDimension(dimension);
@@ -2571,10 +2371,7 @@ public class LumosChunkIlluminator
 		return b;
 	}
 
-	/// <summary>
-	/// Обрабатывает список запланированных обновлений блочного света (например, при загрузке чанка).
-	/// Регистрирует источники и сбрасывает весь пакет один раз.
-	/// </summary>
+	/// <summary>Обрабатывает запланированные обновления блочного света.</summary>
 	public void ProcessScheduledBlockLightUpdates(List<Vec4i> scheduledUpdates)
 	{
 		if (scheduledUpdates is null || scheduledUpdates.Count == 0)
@@ -2610,9 +2407,7 @@ public class LumosChunkIlluminator
 		FlushPendingLightUpdates();
 	}
 
-	/// <summary>
-	/// BFS-распространение солнечного света из стека затравочных позиций внутри колонки.
-	/// </summary>
+	/// <summary>Распространяет солнечный свет внутри колонки.</summary>
 	private void SpreadSunLightInColumn(Stack<FastBlockPos> stack, IWorldChunk[] chunks)
 	{
 		int num = chunkSize;
@@ -2718,7 +2513,6 @@ public class LumosChunkIlluminator
 		return unpackedChunkFast.Lighting.GetSunlight(index3d) - abs;
 	}
 
-	// ─── Внутренняя механика батчинга солнечного света ───────────────────
 
 	/// <summary>Очередь обновлений солнечного света: упакованный ключ колонки → максимальный startChunkY.</summary>
 	private readonly Dictionary<long, int> pendingSunlightUpdates = new(64);
@@ -2730,10 +2524,7 @@ public class LumosChunkIlluminator
 		return ((long)(cx & 0x1FFFFF)) | ((long)(cz & 0x1FFFFF) << 21) | ((long)(dim & 0x3FF) << 42);
 	}
 
-	/// <summary>
-	/// Обновляет солнечный свет при изменении прозрачности блока.
-	/// ОТЛОЖЕННЫЙ ВЫЗОВ: просто ставит колонку в очередь для пакетной обработки в конце тика.
-	/// </summary>
+	/// <summary>Ставит изменение солнечного света в очередь.</summary>
 	public FastSetOfLongs UpdateSunLight(
 		int posX, int posY, int posZ, int oldAbsorb, int newAbsorb)
 	{
@@ -2798,11 +2589,7 @@ public class LumosChunkIlluminator
 	}
 
 
-	/// <summary>
-	/// Вычисляет и применяет один полный пакет обновлений солнечного света.
-	/// Работает во временных массивах (staging), чтобы рендер-поток не видел
-	/// промежуточное "обнуленное" состояние, что полностью устраняет мерцание мобов и меша.
-	/// </summary>
+	/// <summary>Применяет пакет обновлений солнечного света.</summary>
 	public FastSetOfLongs FlushPendingSunLightUpdates()
 	{
 		FastSetOfLongs touchedChunks = [];
@@ -2847,7 +2634,7 @@ public class LumosChunkIlluminator
 
 		currentSunStaging.Clear();
 
-		// 1. Выделяем стейджинг-массивы и копируем старый свет
+		// Выделяем стейджинг-массивы и копируем старый свет
 		foreach (var (cx, cz, dim, startChunkY, chunks) in validColumns)
 		{
 			int dimOffset = dim * 1024;
@@ -2864,7 +2651,7 @@ public class LumosChunkIlluminator
 			}
 		}
 
-		// 2. Гасим и пересчитываем свет строго внутри стейджинг-буфера
+		// Гасим и пересчитываем свет строго внутри стейджинг-буфера
 		foreach (var (cx, cz, dim, startChunkY, chunks) in validColumns)
 		{
 			currentDimOffset = dim * 1024;
@@ -2880,14 +2667,14 @@ public class LumosChunkIlluminator
 			SunlightFlood(chunks, cx, startChunkY, cz);
 		}
 
-		// 3. Обмен на границах чанков
+		// Обмен на границах чанков
 		foreach (var (cx, cz, dim, startChunkY, chunks) in validColumns)
 		{
 			currentDimOffset = dim * 1024;
 			SunLightFloodNeighbourChunks(chunks, cx, startChunkY, cz, dim);
 		}
 
-		// 4. Атомарный коммит в живые массивы Lighting
+		// Фиксация результата в живые массивы Lighting
 		foreach (var (cx, cz, dim, startChunkY, chunks) in validColumns)
 		{
 			int dimOffset = dim * 1024;
@@ -2917,7 +2704,7 @@ public class LumosChunkIlluminator
 			}
 		}
 
-		// 5. Возвращаем стейджинг-массивы в пул (Zero-GC)
+		// Возвращаем стейджинг-массивы в пул (Zero-GC)
 		foreach (var arr in currentSunStaging.Values)
 		{
 			if (sunStagingPool.Count < 512) sunStagingPool.Push(arr);
@@ -2927,10 +2714,7 @@ public class LumosChunkIlluminator
 		return touchedChunks;
 	}
 
-	/// <summary>
-	/// Обёртка, которая сбрасывает и блочный, и солнечный свет одной пачкой.
-	/// Возвращает объединённый набор изменённых чанков от обоих процессов.
-	/// </summary>
+	/// <summary>Применяет пакеты блочного и солнечного света.</summary>
 	public FastSetOfLongs FlushPendingLightUpdates()
 	{
 		FastSetOfLongs touchedChunks = FlushPendingBlockLightUpdates();
@@ -2939,10 +2723,7 @@ public class LumosChunkIlluminator
 		return touchedChunks;
 	}
 
-	/// <summary>
-	/// Проверяет, достигает ли солнечный свет блока напрямую сверху
-	/// (нет непрозрачных препятствий в колонне). Используется для оптимизации BFS.
-	/// </summary>
+	/// <summary>Проверяет прямое освещение солнечным светом.</summary>
 	public bool IsDirectlyIlluminated(int posX, int posY, int posZ)
 	{
 		int num = chunkSize;
@@ -2980,17 +2761,7 @@ public class LumosChunkIlluminator
 		return defaultSunLight - num2 == num3;
 	}
 
-	/// <summary>
-	/// BFS-распространение солнечного света из очереди упакованных позиций.
-	/// Используется ванильным конвейером пересчета для инкрементальных обновлений.
-	/// 
-	/// Формат упаковки в QueueOfInt (num2):
-	/// Биты 0-7:   Смещение X (со знаком, +128)
-	/// Биты 8-15:  Смещение Y (со знаком, +128)
-	/// Биты 16-23: Смещение Z (со знаком, +128)
-	/// Биты 24-28: Уровень света (0-31)
-	/// Биты 29-31: Индекс грани, откуда пришли + 1 (используется для предотвращения обратного хода)
-	/// </summary>
+	/// <summary>Распространяет солнечный свет из очереди позиций.</summary>
 	public void SpreadSunlightAt(
 		QueueOfInt unhandledPositions, BlockPos centerPos,
 		bool isDirectlyIlluminated, FastSetOfLongs touchedChunks)
@@ -3079,12 +2850,7 @@ public class LumosChunkIlluminator
 		tmpPos.SetDimension(0);
 	}
 
-	/// <summary>
-	/// BFS "распространение тени": гасит солнечный свет при появлении препятствия.
-	/// Сохраненный свет (ярче, чем волна гашения) собирается в retainedLightToSpread
-	/// для повторного распространения.
-	/// Формат упаковки в QueueOfInt аналогичен SpreadSunlightAt.
-	/// </summary>
+	/// <summary>Гасит солнечный свет и сохраняет остатки для BFS.</summary>
 	public void ClearSunlightAt(
 		QueueOfInt positionsToClear, BlockPos centerPos,
 		bool isDirectlyIlluminated, QueueOfInt retainedLightToSpread,
@@ -3180,11 +2946,7 @@ public class LumosChunkIlluminator
 	}
 
 
-	/// <summary>
-	/// Унифицированный детектор дверей/люков. Использует два кэша по BlockId
-	/// для быстрого отказа: GetBlockEntity/GetBehavior вызываются только для
-	/// блоков, которые заведомо являются дверью/люком или их прокси-мультиблоком.
-	/// </summary>
+	/// <summary>Проверяет кэши BlockId и базовый блок прокси-мультиблока.</summary>
 	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private bool IsDoorBlock(Block block, BlockPos pos)
 	{
@@ -3193,12 +2955,12 @@ public class LumosChunkIlluminator
 
 		int id = block.BlockId;
 
-		// 1. Быстрый путь: блок сам по себе является дверью/люком.
+		// Быстрый путь: блок сам по себе является дверью/люком.
 		// GetBehavior не нужен: для освещения важна геометрия (CollisionBoxes), 
 		// которая определяется типом блока и всегда присутствует у дверей.
 		if (isDoorCache[id]) return true;
 
-		// 2. Прокси мультиблока: проверяем базовый блок через тот же кэш.
+		// Прокси мультиблока: проверяем базовый блок через тот же кэш.
 		if (!isMultiblockCache[id]) return false;
 
 		BlockPos mainPos = pos.AddCopy(((BlockMultiblock)block).OffsetInv);
@@ -3208,10 +2970,7 @@ public class LumosChunkIlluminator
 		return mainBlock is not null && isDoorCache[mainBlock.BlockId];
 	}
 
-	/// <summary>
-	/// Очищает все статические кэши (направления сфер Фибоначчи и кэши свойств блоков по BlockId).
-	/// Вызывается при выгрузке мода/мира для освобождения памяти.
-	/// </summary>
+	/// <summary>Очищает кэш сфер Фибоначчи и массивы свойств блоков.</summary>
 	public static void ClearCaches()
 	{
 		sphereCache.Clear();

@@ -8,10 +8,7 @@ using Vintagestory.Common;
 
 namespace Lumos.Core;
 
-/// <summary>
-/// Связывает каждый ванильный ChunkIlluminator с его LumosChunkIlluminator.
-/// Создание происходит лениво — при первом вызове любого пропатченного метода.
-/// </summary>
+/// <summary>Связывает vanilla ChunkIlluminator с LumosChunkIlluminator.</summary>
 public static class LumosStateHolder
 {
     private static readonly ConditionalWeakTable<ChunkIlluminator, LumosChunkIlluminator> _map = new();
@@ -43,13 +40,13 @@ public static class LumosStateHolder
 
     public static void RegisterBlockAccessor(IBlockAccessor blockAccess, ChunkIlluminator illuminator)
     {
-        if (blockAccess != null && illuminator != null)
+        if (blockAccess is not null && illuminator is not null)
             _blockAccessMap.TryAdd(blockAccess, illuminator);
     }
 
-    public static LumosChunkIlluminator GetByBlockAccessor(IBlockAccessor blockAccess)
+    public static LumosChunkIlluminator? GetByBlockAccessor(IBlockAccessor blockAccess)
     {
-        if (blockAccess != null && _blockAccessMap.TryGetValue(blockAccess, out var vanilla))
+        if (blockAccess is not null && _blockAccessMap.TryGetValue(blockAccess, out var vanilla))
             return GetOrCreate(vanilla);
         return null;
     }
@@ -77,7 +74,7 @@ public static class LumosStateHolder
         lumos.InitFromVanillaConstructor(chunkProvider, readBlockAccess, chunkSize);
 
         var blockTypes = (IList<Block>)_fBlockTypes.GetValue(vanilla);
-        if (blockTypes != null)
+        if (blockTypes is not null)
         {
             var defaultSunLight = (ushort)_fDefaultSunLight.GetValue(vanilla);
             var mapsizex = (int)_fMapSizeX.GetValue(vanilla);

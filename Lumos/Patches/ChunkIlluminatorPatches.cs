@@ -10,12 +10,7 @@ using Vintagestory.Server;
 
 namespace Lumos.Patches;
 
-/// <summary>
-/// Harmony-патчи на ванильный ChunkIlluminator. Стратегия: в основном Prefix-патчи,
-/// полностью заменяющие ванильные методы, плюс постфиксы для инициализации мировых
-/// кэшей и финального сброса накопленного пакета в конце очереди.
-/// LumosChunkIlluminator создаётся лениво через LumosStateHolder.GetOrCreate().
-/// </summary>
+/// <summary>Harmony-патчи освещения и инициализации Lumos.</summary>
 public static class ChunkIlluminatorPatches
 {
     [HarmonyPatch(typeof(ChunkIlluminator), "InitForWorld")]
@@ -133,10 +128,7 @@ public static class ChunkIlluminatorPatches
         }
     }
 
-    /// <summary>
-    /// Фейковое поглощение 33 от дверей/люков: дублируем в UpdateBlockLight
-    /// (блочный свет) И в UpdateSunLight (солнечный свет — двери его тоже блокируют).
-    /// </summary>
+    /// <summary>Обновляет блочный и солнечный свет при изменении поглощения.</summary>
     [HarmonyPatch(typeof(ChunkIlluminator), "UpdateSunLight")]
     public static class UpdateSunLight_Prefix
     {
@@ -204,7 +196,7 @@ public static class ChunkIlluminatorPatches
     {
         static void Postfix(ServerSystemRelight __instance)
         {
-            if (__instance.chunkIlluminator == null) return;
+            if (__instance.chunkIlluminator is null) return;
             if (!LumosStateHolder.TryGet(__instance.chunkIlluminator, out LumosChunkIlluminator lumos)) return;
             lumos.FlushPendingLightUpdates();
         }
